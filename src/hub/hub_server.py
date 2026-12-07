@@ -1,0 +1,1176 @@
+"""UTK Hub: a small local control panel for VIVE Ultimate Trackers in WiFi-only mode.
+
+Serves a page on http://127.0.0.1:19010 (local only) that shows the connected trackers, powers
+them off, blinks them, starts/stops the WiFi bridge service, and runs the guided map building
+(mapbuild_live.py) with live progress.
+
+Talks to the WiFi bridge (citrand's Vive_Ultimate_tracker_Wifi_Solution, with our local "raw"
+patch) through its HTTP API on 127.0.0.1:19006.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ipaddress
+import json
+import os
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+MAPTOOLS = (ROOT / "maptools") if (ROOT / "maptools").is_dir() else (ROOT / "02-MapTools")
+sys.path.insert(0, str(MAPTOOLS))
+sys.path.insert(0, str(ROOT))
+import mapbuild_live  # noqa: E402
+from mapsync import LanMapSync  # noqa: E402
+import pc_map_merger  # noqa: E402
+import pc_map_puller  # noqa: E402
+import pc_map_server  # noqa: E402
+
+BRIDGE = mapbuild_live.BRIDGE
+APP = BRIDGE / "app" / "UTK-WiFiOnly-App.ps1"
+BRIDGE_API = "http://127.0.0.1:19006"
+PORT = 19010
+MAP_BACKUP_ROOT = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "Map Backups"
+
+_lock = threading.Lock()
+_room = None
+_map_sync: LanMapSync | None = None
+_pc_map_job: "PcMapJob | None" = None
+_service_job = {"busy": False, "last": ""}
+_usb_lock = threading.Lock()
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def find_adb() -> str | None:
+    candidates = [
+        ROOT / "03-USB-ADB" / "platform-tools" / "adb.exe",
+        HERE.parent / "platform-tools" / "adb.exe",
+        HERE / "platform-tools" / "adb.exe",
+    ]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Android" / "platform-tools" / "adb.exe")
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    found = shutil.which("adb")
+    return found
+
+
+def detect_lan_ips() -> list[str]:
+    found: list[str] = []
+    for probe in ("192.168.0.1", "192.168.1.1", "10.0.0.1", "8.8.8.8"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((probe, 80))
+                ip = s.getsockname()[0]
+                if ip and not ip.startswith("127.") and ip not in found:
+                    found.append(ip)
+        except OSError:
+            pass
+    try:
+        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if ip and not ip.startswith("127.") and ip not in found:
+                found.append(ip)
+    except OSError:
+        pass
+    return found
+
+
+def _run_adb(adb: str, args: list[str], timeout: float = 12.0) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        [adb, *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_NO_WINDOW,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _adb_shell(adb: str, serial: str, cmd: str, timeout: float = 12.0) -> tuple[int, str, str]:
+    wrapped = "ls -l /sdcard/ >/dev/null 2>&1; " + cmd
+    last = (1, "", "adb shell failed")
+    for _ in range(2):
+        last = _run_adb(adb, ["-s", serial, "shell", wrapped], timeout=timeout)
+        if last[0] == 0:
+            return last
+        if "closed" not in (last[1] + last[2]).lower():
+            break
+        time.sleep(0.3)
+    return last
+
+
+def usb_status() -> dict:
+    ips = detect_lan_ips()
+    adb = find_adb()
+    if not adb:
+        return {"ok": False, "adbFound": False, "lanIp": ips[0] if ips else "", "lanIps": ips, "device": None,
+                "error": "未找到 adb.exe（请确认 platform-tools 目录完整）。"}
+    try:
+        rc, out, err = _run_adb(adb, ["devices"], timeout=8.0)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "adbFound": True, "lanIp": ips[0] if ips else "", "lanIps": ips, "device": None,
+                "error": f"执行 adb 失败：{exc}"}
+    if rc != 0:
+        return {"ok": False, "adbFound": True, "lanIp": ips[0] if ips else "", "lanIps": ips, "device": None,
+                "error": (err or out or "adb devices 失败").strip()}
+    serials = []
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == "device":
+            serials.append(parts[0])
+    if not serials:
+        return {"ok": True, "adbFound": True, "lanIp": ips[0] if ips else "", "lanIps": ips, "device": None}
+    serial = serials[0]
+    keys = [
+        "horusd.rom.version",
+        "persist.horusd.wifi.only.mode",
+        "persist.horusd.wifi.only.ssid",
+        "persist.horusd.wifi.only.ip",
+        "persist.horusd.wifi.only.port",
+        "persist.horusd.wifi.only.cc",
+        "persist.wifid.ip",
+    ]
+    cmd = "; ".join(f'echo "{k}=$(getprop {k})"' for k in keys)
+    rc, out, err = _adb_shell(adb, serial, cmd, timeout=10.0)
+    props: dict[str, str] = {}
+    if rc == 0:
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+    mode_val = props.get("persist.horusd.wifi.only.mode", "0")
+    return {
+        "ok": True,
+        "adbFound": True,
+        "lanIp": ips[0] if ips else "",
+        "lanIps": ips,
+        "device": {
+            "serial": serial,
+            "firmware": props.get("horusd.rom.version", ""),
+            "mode": "wifi" if mode_val == "1" else "dongle",
+            "ssid": props.get("persist.horusd.wifi.only.ssid", ""),
+            "serverIp": props.get("persist.horusd.wifi.only.ip", ""),
+            "staticIp": props.get("persist.wifid.ip", ""),
+            "country": props.get("persist.horusd.wifi.only.cc", "") or "CN",
+        },
+        "extraCount": max(0, len(serials) - 1),
+    }
+
+
+def _shq(val: str) -> str:
+    return "'" + val.replace("'", "'\"'\"'") + "'"
+
+
+def usb_apply_wifi(body: dict) -> dict:
+    adb = find_adb()
+    if not adb:
+        return {"ok": False, "error": "未找到 adb.exe。"}
+    server_ip = str(body.get("serverIp", "")).strip()
+    try:
+        server_ip = str(ipaddress.IPv4Address(server_ip))
+    except ValueError:
+        return {"ok": False, "error": "请输入有效的电脑局域网 IPv4 地址（例如 192.168.0.123）。"}
+    static_ip = str(body.get("staticIp", "")).strip()
+    if static_ip:
+        try:
+            static_ip = str(ipaddress.IPv4Address(static_ip))
+        except ValueError:
+            return {"ok": False, "error": "追踪器静态 IP 格式无效（留空则使用自动获取 DHCP）。"}
+    ssid = str(body.get("ssid", "")).strip()
+    password = str(body.get("password", ""))
+    country = (str(body.get("country", "")).strip().upper() or "CN")[:2]
+    if not country.isalpha() or len(country) != 2:
+        country = "CN"
+
+    with _usb_lock:
+        st = usb_status()
+        dev = st.get("device")
+        if not dev:
+            return {"ok": False, "error": "未检测到 USB 连接的追踪器，请先插好数据线。"}
+        serial = dev["serial"]
+        existing_ssid = dev.get("ssid", "")
+        if not ssid and not existing_ssid:
+            return {"ok": False, "error": "这台追踪器里还没有保存 WiFi，请填写 5GHz WiFi 名称和密码。"}
+        if ssid and not password and ssid != existing_ssid:
+            return {"ok": False, "error": "更换 WiFi 名称时，请同时填写新 WiFi 的密码。"}
+
+        props_to_set = [
+            ("persist.horusd.wifi.only.ip", server_ip),
+            ("persist.horusd.wifi.only.port", "9005"),
+            ("persist.horusd.wifi.only.proto", "udp"),
+            ("persist.wifi.only.proto", "udp"),
+            ("persist.horusd.wifi.only.cc", country),
+            ("persist.horusd.wifi.only.freq", "0"),
+            ("persist.horusd.wifi.only.mode", "1"),
+            ("persist.lambda.tstatic.stby", "0"),
+            ("persist.lambda.lost.stby", "0"),
+            ("persist.horusd.timeout.recover", "0"),
+            ("persist.horusd.connecting.sec", "60"),
+            ("persist.wifid.ip", static_ip),
+        ]
+        if ssid:
+            props_to_set.append(("persist.horusd.wifi.only.ssid", ssid))
+        if password:
+            props_to_set.append(("persist.horusd.wifi.only.pw", password))
+            props_to_set.append(("persist.horusd.wifi.only.passwd", password))
+
+        cmds = [f"setprop {k} {_shq(v)}" for k, v in props_to_set]
+        cmds.append("setprop ctl.restart wifid")
+        cmds.append("setprop ctl.restart horusd")
+        cmds.append('echo "CHECK_MODE=$(getprop persist.horusd.wifi.only.mode)"')
+        cmds.append('echo "CHECK_IP=$(getprop persist.horusd.wifi.only.ip)"')
+        cmds.append('echo "CHECK_SSID=$(getprop persist.horusd.wifi.only.ssid)"')
+
+        try:
+            rc, out, err = _adb_shell(adb, serial, "; ".join(cmds), timeout=20.0)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"写入失败：{exc}"}
+        if rc != 0:
+            return {"ok": False, "error": f"ADB 写入失败：{(err or out).strip()}"}
+        check = {}
+        for line in out.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                check[k.strip()] = v.strip()
+        if check.get("CHECK_MODE") != "1" or check.get("CHECK_IP") != server_ip:
+            return {"ok": False, "error": f"写入校验未通过（mode={check.get('CHECK_MODE')} ip={check.get('CHECK_IP')}）。"}
+        used_ssid = check.get("CHECK_SSID") or ssid or existing_ssid
+        return {
+            "ok": True,
+            "message": f"写入成功！{serial} 已切为 WiFi 模式（WiFi: {used_ssid} → 电脑: {server_ip}）。现在可拔掉 USB 线。",
+        }
+
+
+def usb_restore_dongle() -> dict:
+    adb = find_adb()
+    if not adb:
+        return {"ok": False, "error": "未找到 adb.exe。"}
+    with _usb_lock:
+        st = usb_status()
+        dev = st.get("device")
+        if not dev:
+            return {"ok": False, "error": "未检测到 USB 连接的追踪器，请先插好数据线。"}
+        serial = dev["serial"]
+        cmds = [
+            "setprop persist.horusd.wifi.only.mode 0",
+            "setprop ctl.restart wifid",
+            "setprop ctl.restart horusd",
+            'echo "CHECK_MODE=$(getprop persist.horusd.wifi.only.mode)"',
+        ]
+        try:
+            rc, out, err = _adb_shell(adb, serial, "; ".join(cmds), timeout=20.0)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"切换失败：{exc}"}
+        if rc != 0:
+            return {"ok": False, "error": f"ADB 切换失败：{(err or out).strip()}"}
+        if "CHECK_MODE=0" not in out:
+            return {"ok": False, "error": "切换接收器模式校验未通过。"}
+        return {"ok": True, "message": f"{serial} 已切回接收器模式（已保留原 WiFi 账号密码）。"}
+
+
+class MotionWatcher:
+    """Tails the bridge's debug log and flags trackers that are being shaken (fast rotation)."""
+
+    SHAKE_DEG_PER_S = 150.0   # rotation speed that counts as shaking
+    HOLD_S = 1.5              # keep the flag this long after the last fast movement
+
+    def __init__(self):
+        self.state: dict[str, dict] = {}   # ip -> {"q":..., "t":..., "until": wall time}
+        self.path = None
+        self.fh = None
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def shaking(self, ip: str) -> bool:
+        s = self.state.get(ip)
+        return bool(s and s.get("until", 0) > time.time())
+
+    def _open_newest(self) -> None:
+        try:
+            newest = mapbuild_live.LogSource._newest()
+        except SystemExit:
+            return
+        if self.fh:
+            self.fh.close()
+        self.path = newest
+        self.fh = self.path.open("r", encoding="utf-8", errors="replace")
+        self.fh.seek(0, os.SEEK_END)
+
+    def _loop(self) -> None:
+        last_check = 0.0
+        while True:
+            try:
+                now = time.time()
+                if self.fh is None or now - last_check > 5:
+                    last_check = now
+                    try:
+                        newest = mapbuild_live.LogSource._newest()
+                    except SystemExit:
+                        newest = None
+                    if newest is not None and (self.fh is None or newest != self.path or newest.stat().st_size < self.fh.tell()):
+                        self._open_newest()
+                if self.fh is None:
+                    time.sleep(1)
+                    continue
+                got = False
+                while True:
+                    where = self.fh.tell()
+                    line = self.fh.readline()
+                    if not line:
+                        break
+                    if not line.endswith("\n"):
+                        self.fh.seek(where)
+                        break
+                    got = True
+                    if '"udp_recv"' in line and "compact_udp25" in line:
+                        self._pose(line)
+                if not got:
+                    time.sleep(0.05)
+            except Exception:  # noqa: BLE001 - keep watching whatever happens
+                time.sleep(1)
+
+    def _pose(self, line: str) -> None:
+        try:
+            e = json.loads(line)
+            p = bytes.fromhex(e["preview_hex"])
+        except (ValueError, KeyError):
+            return
+        if len(p) != 43:
+            return
+        fr = b"\x02" + p[5:43]
+        if not fr[3] & 0x80 or (fr[38] & 0x0F) not in (2, 4):
+            return
+        import math
+        import struct
+
+        q = struct.unpack("<4e", fr[16:24])
+        n = math.sqrt(sum(c * c for c in q)) or 1.0
+        q = tuple(c / n for c in q)
+        t = e["time_ns"] / 1e9
+        ip = str(e.get("peer", "")).split(":")[0]
+        s = self.state.setdefault(ip, {})
+        if "q" in s and t - s["t"] >= 0.05:
+            dot = abs(sum(a * b for a, b in zip(q, s["q"])))
+            angle = math.degrees(2 * math.acos(min(1.0, dot)))
+            if angle / (t - s["t"]) >= self.SHAKE_DEG_PER_S:
+                s["until"] = time.time() + self.HOLD_S
+            s["q"], s["t"] = q, t
+        elif "q" not in s:
+            s["q"], s["t"] = q, t
+
+
+motion = None
+
+
+def _candidate_bridge_keys() -> list[str]:
+    paths = [BRIDGE / "configs" / "http_api_key.txt"]
+    env_bridge = os.environ.get("UTK_BRIDGE_DIR")
+    if env_bridge:
+        paths.insert(0, Path(env_bridge) / "configs" / "http_api_key.txt")
+    keys: list[str] = []
+    for p in paths:
+        try:
+            k = p.read_text(encoding="utf-8").strip()
+            if k and k not in keys:
+                keys.append(k)
+        except OSError:
+            pass
+    return keys or [""]
+
+
+def bridge(method: str, path: str, body: dict | None = None, timeout: float = 3.0):
+    payload = None if body is None else json.dumps(body).encode("utf-8")
+    last = (0, {"ok": False, "error": "bridge not reachable"})
+    for key in _candidate_bridge_keys():
+        req = urllib.request.Request(
+            BRIDGE_API + path,
+            data=payload,
+            method=method,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                parsed = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                parsed = {"ok": False, "error": str(exc)}
+            last = (exc.code, parsed)
+            if exc.code in (401, 403):
+                continue
+            return last
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            return 0, {"ok": False, "error": f"bridge not reachable: {exc}"}
+    return last
+
+
+def describe_message(text: str) -> str:
+    if not text:
+        return ""
+    if text.startswith("MS"):
+        try:
+            map_id, status = text[2:].split(",")
+            return {
+                "1": "有地图", "2": "没有地图", "3": "新地图已建立", "4": "地图已保存", "5": "地图保存失败",
+                "6": "地图已加载", "7": "地图对不上", "8": "特征太少", "9": "建图：等待静止", "10": "建图中",
+            }.get(status, text) + ("" if map_id == "-1" else f"（地图 {map_id}）")
+        except ValueError:
+            return text
+    if text == "p83:0:0":
+        return "丢失追踪"
+    if text == "p83:0:8":
+        return "已定位"
+    if text.startswith("AHT"):
+        return "闪灯"
+    if text.startswith("NAV"):
+        return "固件 " + text[3:]
+    return text
+
+
+def devices() -> dict:
+    code, status = bridge("GET", "/status")
+    if code != 200:
+        return {"service": False, "debug": False, "devices": [], "error": status.get("error", "")}
+    code, data = bridge("GET", "/devices")
+    rows = []
+    for d in data.get("devices", []) if code == 200 else []:
+        pose = str(d.get("PoseStatus") or "")
+        nib = -1
+        if pose.startswith("0x"):
+            try:
+                nib = int(pose[2:4], 16) & 0x0F
+            except ValueError:
+                pass
+        age = float(d.get("LastPoseAgeMs") or 0)
+        if d.get("State") == "udp_pose_active" or (nib >= 0 and age < 6000):
+            track = {2: "tracking", 4: "tracking", 3: "lost"}.get(nib, "nodata")
+        else:
+            track = "nodata"
+        fw = str(d.get("Firmware") or "")
+        rows.append({
+            "ip": d.get("IP"),
+            "serial": d.get("TrackerSN") or "",
+            "firmware": fw.split(".")[-1] if fw else "",
+            "battery": d.get("BatteryPercent"),
+            "track": track,
+            "positionValid": nib == 2 and age < 6000,
+            "last": d.get("LastCommand") or "",
+            "lastText": describe_message(str(d.get("LastCommand") or "")),
+            "shaking": bool(motion and motion.shaking(str(d.get("IP")))),
+        })
+    rows.sort(key=lambda r: r["serial"] or r["ip"] or "")
+    return {
+        "service": True, "debug": bool(status.get("debug_log")), "devices": rows,
+        "mapSyncReady": bool(status.get("map_sync_host_override") and status.get("debug_log")),
+    }
+
+
+def run_app(action: str, *extra: str) -> None:
+    """Run the WiFi solution CLI in the background (StartService / StopService)."""
+    _service_job["busy"] = True
+
+    def job():
+        try:
+            env = dict(os.environ)
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(APP), "-Action", action, *extra],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, timeout=90,
+            )
+            _service_job["last"] = f"{action}: exit {proc.returncode}"
+        except Exception as exc:  # noqa: BLE001
+            _service_job["last"] = f"{action}: {exc}"
+        finally:
+            _service_job["busy"] = False
+
+    threading.Thread(target=job, daemon=True).start()
+
+
+class RoomSetup:
+    """Calibrate a room on one tracker, then copy its saved map in sequence."""
+
+    def __init__(self, builder, source, receivers):
+        self.builder = builder
+        self.source = source
+        self.receivers = [
+            {"ip": d["ip"], "serial": d["serial"], "state": "waiting", "text": "等待校准完成"}
+            for d in receivers
+        ]
+        self.cancelled = threading.Event()
+        self.sync = None
+        self.stage = "calibrating"
+        self.text = ""
+        self.error = ""
+        self.active = True
+
+    def snapshot(self):
+        result = dict(self.builder.state)
+        if self.stage != "calibrating":
+            result.update(stage=self.stage, text=self.text, lost=False)
+        receivers = [dict(row) for row in self.receivers]
+        if self.sync is not None:
+            for row in receivers:
+                if row["state"] == "copying":
+                    row["text"] = self.sync.state["text"]
+        return dict(result, active=self.active, ip=self.source["ip"], error=self.error, receivers=receivers)
+
+    def cancel(self):
+        self.cancelled.set()
+        self.builder.cancelled = True
+        if self.sync is not None:
+            self.sync.cancelled.set()
+
+    def _calibrate(self):
+        builder = self.builder
+        try:
+            builder.run()
+            if builder.state["result"] != "ok":
+                self.error = "未确认新地图已保存并加载。"
+        except (Exception, SystemExit) as exc:
+            self.error = "已取消校准。" if self.cancelled.is_set() else str(exc)
+            builder.out.line(f"STOP: {exc}")
+        finally:
+            try:
+                if builder.map_mode_entered:
+                    self.stage = "source_ready"
+                    self.text = "正在恢复地图源的日常追踪…"
+                    failures = []
+                    for command in ("FW2", "ATM21"):
+                        try:
+                            send_tracker(self.source["ip"], command)
+                        except (OSError, RuntimeError) as exc:
+                            failures.append(str(exc))
+                    if failures:
+                        raise RuntimeError(" ".join(failures))
+                    if not self.error and not self.cancelled.is_set():
+                        builder.wait(1.5, allow_pose_gap=True)
+                        builder.status = None
+                        if not builder.wait_until(builder.tracking, 35, allow_pose_gap=True):
+                            raise RuntimeError("地图源尚未恢复有效追踪。")
+            except (OSError, RuntimeError, SystemExit) as exc:
+                reason = "已取消校准。" if self.cancelled.is_set() else str(exc)
+                self.error = (self.error + " " + reason).strip()
+            finally:
+                builder.src.fh.close()
+                builder.out.close()
+
+    def _copy_maps(self):
+        self.stage = "sync"
+        total = len(self.receivers)
+        for number, receiver in enumerate(self.receivers, 1):
+            if self.cancelled.is_set():
+                return
+            by_serial = {row["serial"]: row for row in devices()["devices"]}
+            source = by_serial.get(self.source["serial"], {})
+            target = by_serial.get(receiver["serial"], {})
+            if not source.get("positionValid"):
+                receiver.update(state="failed", text="地图源当前无法定位。")
+                continue
+            if target.get("track") not in ("tracking", "lost"):
+                receiver.update(state="skipped", text="设备不在线，未分发。")
+                continue
+            receiver.update(ip=target["ip"], state="copying", text="正在建立地图会话…")
+            self.text = f"正在分发地图 · {number} / {total}"
+            try:
+                job = make_map_sync(source["ip"], target["ip"], localize_timeout=12)
+                with _lock:
+                    if self.cancelled.is_set():
+                        job.cancelled.set()
+                    self.sync = job
+                job.run()
+                success = job.state.get("received", False)
+                if job.state.get("error"):
+                    state = "cancelled" if self.cancelled.is_set() else "failed"
+                elif job.state.get("localized"):
+                    state = "done"
+                else:
+                    state = "received"
+                receiver.update(state=state, text=job.state["text"], received=success)
+            except (OSError, RuntimeError) as exc:
+                receiver.update(state="failed", text=str(exc))
+            finally:
+                self.sync = None
+
+    def run(self):
+        try:
+            self._calibrate()
+            if not self.error and not self.cancelled.is_set() and self.receivers:
+                self._copy_maps()
+        except Exception as exc:  # noqa: BLE001 - make the final state visible on unexpected errors
+            self.error = str(exc)
+        finally:
+            if self.error or self.cancelled.is_set():
+                for row in self.receivers:
+                    if row["state"] == "waiting":
+                        row.update(state="skipped", text="本次未分发。")
+            if self.cancelled.is_set():
+                self.stage = "cancelled"
+                self.text = self.error or "已取消剩余分发。"
+            elif self.error:
+                self.stage = "failed"
+                self.text = self.error
+            else:
+                self.stage = "done"
+                sent = sum(row.get("received", False) for row in self.receivers)
+                pending = sum(row["state"] == "received" for row in self.receivers)
+                if self.receivers:
+                    self.text = f"地图已保存，已分发 {sent} / {len(self.receivers)} 台。"
+                    if pending:
+                        self.text += f" {pending} 台待重新定位。"
+                else:
+                    self.text = "房间校准完成，地图已保存。"
+            self.active = False
+
+
+def mapbuild_state() -> dict:
+    with _lock:
+        return _room.snapshot() if _room is not None else {"active": False, "ip": "", "receivers": []}
+
+
+def room_active() -> bool:
+    return _room is not None and _room.active
+
+
+def start_mapbuild(ip: str, resume: bool, receivers: list[str]) -> dict:
+    global _room
+    if ip in receivers or len(set(receivers)) != len(receivers):
+        return {"ok": False, "error": "地图源和接收设备不能重复。"}
+    with _lock:
+        if room_active() or map_sync_active() or _service_job["busy"]:
+            return {"ok": False, "error": "请等待当前操作结束。"}
+        current = devices()
+        if not current.get("debug"):
+            return {"ok": False, "error": "请先启动支持房间校准的桥接服务。"}
+        if receivers and not current.get("mapSyncReady"):
+            return {"ok": False, "error": "桥接服务暂不支持地图分发。"}
+        by_ip = {d["ip"]: d for d in current["devices"]}
+        source = by_ip.get(ip)
+        if not source or source["track"] not in ("tracking", "lost") or not source["serial"]:
+            return {"ok": False, "error": "请唤醒地图源后再试。"}
+        targets = [by_ip.get(address) for address in receivers]
+        if any(not d or not d["serial"] or d["track"] not in ("tracking", "lost") for d in targets):
+            return {"ok": False, "error": "选中的接收设备有离线的，请唤醒后再试。"}
+        args = argparse.Namespace(ip=ip, resume=resume, replay=None, no_send=False, mute=False, country="CN")
+        try:
+            builder = mapbuild_live.Run(args)
+        except (OSError, SystemExit) as exc:
+            return {"ok": False, "error": str(exc)}
+        job = RoomSetup(builder, source, targets)
+        _room = job
+        threading.Thread(target=job.run, daemon=True).start()
+        return {"ok": True}
+
+
+def pc_map_active() -> bool:
+    return _pc_map_job is not None and _pc_map_job.state.get("active", False)
+
+
+def list_pc_maps() -> list[dict]:
+    if not MAP_BACKUP_ROOT.is_dir():
+        return []
+    found: list[dict] = []
+    for gen in MAP_BACKUP_ROOT.rglob("general.db"):
+        folder = gen.parent
+        try:
+            meta = pc_map_merger.read_map_meta(folder)
+        except Exception:
+            continue
+        manifest = {}
+        mf = folder / "manifest.json"
+        if mf.is_file():
+            try:
+                manifest = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {}
+        merged = bool(manifest.get("sources_merged", 0) >= 2 or "merged" in folder.name.lower() or "fused" in folder.name.lower())
+        total_bytes = sum(
+            p.stat().st_size for p in (meta["general_db"], meta["map_db"], meta["kf_db"]) if p.is_file()
+        )
+        mtime = max(p.stat().st_mtime for p in (meta["general_db"], meta["map_db"], meta["kf_db"]))
+        rel = str(folder.relative_to(MAP_BACKUP_ROOT))
+        tag = f"融合({manifest.get('sources_merged', 2)}台)" if merged else "单台"
+        label = f"地图 {meta['map_id']} · {tag} · {meta['good_kfs']}帧/{meta['good_mps']}点 · {time.strftime('%m-%d %H:%M', time.localtime(mtime))}"
+        found.append(
+            {
+                "path": str(folder),
+                "rel": rel,
+                "label": label,
+                "mapId": meta["map_id"],
+                "uuid": meta["uuid"],
+                "keyframes": meta["good_kfs"],
+                "mappoints": meta["good_mps"],
+                "merged": merged,
+                "sourcesMerged": int(manifest.get("sources_merged", 1)),
+                "sizeMb": round(total_bytes / (1024 * 1024), 1),
+                "updatedAt": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)),
+                "mtime": mtime,
+            }
+        )
+    found.sort(key=lambda x: x["mtime"], reverse=True)
+    return found[:30]
+
+
+class PcMapJob:
+    def __init__(self, kind: str, fn):
+        self.kind = kind
+        self.fn = fn
+        self.cancelled = threading.Event()
+        self.logs: list[str] = []
+        self.state: dict = {
+            "active": True,
+            "kind": kind,
+            "text": "准备中…",
+            "percent": 0,
+            "error": "",
+            "done": False,
+            "logs": [],
+        }
+
+    def update(self, text: str, percent: int | None = None, log_line: str | None = None):
+        if log_line:
+            ts = time.strftime("%H:%M:%S")
+            self.logs.append(f"[{ts}] {log_line}")
+            if len(self.logs) > 60:
+                self.logs = self.logs[-60:]
+        st = dict(self.state)
+        st["text"] = text
+        if percent is not None:
+            st["percent"] = max(0, min(100, int(percent)))
+        st["logs"] = list(self.logs)
+        self.state = st
+
+    def run(self):
+        try:
+            self.fn(self)
+            if self.cancelled.is_set():
+                self.state = {**self.state, "active": False, "done": False, "text": "已取消。", "logs": list(self.logs)}
+            else:
+                self.state = {**self.state, "active": False, "done": True, "percent": 100, "logs": list(self.logs)}
+        except Exception as exc:  # noqa: BLE001
+            self.update(f"失败：{exc}", log_line=f"错误：{exc}")
+            self.state = {**self.state, "active": False, "done": False, "error": str(exc), "logs": list(self.logs)}
+
+
+def _detect_bridge_ip_for(target_ip: str) -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect((target_ip, 9005))
+        return route.getsockname()[0]
+
+
+def _start_pc_map_job(kind: str, fn) -> dict:
+    global _pc_map_job
+    with _lock:
+        if pc_map_active() or map_sync_active() or room_active() or _service_job["busy"]:
+            return {"ok": False, "error": "请等待当前操作结束。"}
+        job = PcMapJob(kind, fn)
+        _pc_map_job = job
+        threading.Thread(target=job.run, daemon=True).start()
+        return {"ok": True}
+
+
+def _pull_many_parallel(
+    targets: list[dict],
+    base_dir: Path,
+    job: PcMapJob,
+    pct_start: int,
+    pct_end: int,
+    max_concurrency: int = 10,
+) -> list[Path]:
+    """Pull maps from up to max_concurrency trackers in parallel over Wi-Fi."""
+    pulled_dirs: list[Path] = []
+    done_cnt = 0
+    total = max(1, len(targets))
+
+    async def _runner():
+        nonlocal done_cnt
+        sem = asyncio.Semaphore(max(1, min(10, max_concurrency)))
+
+        async def _one(d: dict, idx: int):
+            nonlocal done_cnt
+            if job.cancelled.is_set():
+                return
+            if idx > 0:
+                await asyncio.sleep(idx * 0.25)
+            ip = d["ip"]
+            sn = d.get("serial") or ip
+            out_dir = base_dir / sn
+            async with sem:
+                if job.cancelled.is_set():
+                    return
+                job.update(
+                    f"正在并发拉取 {len(targets)} 台设备的地图（已完成 {done_cnt}/{total}）…",
+                    pct_start + int(done_cnt * (pct_end - pct_start) / total),
+                    f"开始拉取 {sn} ({ip})",
+                )
+                try:
+                    res = await pc_map_puller.pull_map_from_tracker(ip, out_dir)
+                    pulled_dirs.append(out_dir)
+                    done_cnt += 1
+                    job.update(
+                        f"并发拉取中（已完成 {done_cnt}/{total}）：{sn} 地图 {res['map_id']}",
+                        pct_start + int(done_cnt * (pct_end - pct_start) / total),
+                        f"拉取成功 {sn} -> 地图 {res['map_id']} ({res['keyframes']}帧/{res['mappoints']}点)",
+                    )
+                except Exception as exc:
+                    done_cnt += 1
+                    job.update(
+                        f"并发拉取中（{done_cnt}/{total}），跳过 {sn}",
+                        pct_start + int(done_cnt * (pct_end - pct_start) / total),
+                        f"跳过 {sn}：{exc}",
+                    )
+
+        await asyncio.gather(*(_one(d, i) for i, d in enumerate(targets)))
+
+    asyncio.run(_runner())
+    return pulled_dirs
+
+
+def _push_many_parallel(
+    targets: list[dict],
+    map_dir: Path,
+    map_id: int,
+    job: PcMapJob,
+    pct_start: int,
+    pct_end: int,
+    max_concurrency: int = 10,
+) -> int:
+    """Push one map to up to max_concurrency trackers simultaneously over Wi-Fi."""
+    if not targets:
+        return 0
+    by_ip = {d["ip"]: (d.get("serial") or d["ip"]) for d in targets}
+    listen_ip = _detect_bridge_ip_for(targets[0]["ip"])
+    ips = [d["ip"] for d in targets]
+    done_cnt = 0
+    ok_cnt = 0
+    total = len(ips)
+
+    job.update(
+        f"正在同时向 {total} 台设备灌入地图 {map_id}（最多 10 台并发）…",
+        pct_start,
+        f"并发灌图 {map_id} -> {total} 台 ({', '.join(by_ip.values())})",
+    )
+
+    def _on_done(res: dict):
+        nonlocal done_cnt, ok_cnt
+        done_cnt += 1
+        ip = res["receiver"]
+        sn = by_ip.get(ip, ip)
+        pct = pct_start + int(done_cnt * (pct_end - pct_start) / max(1, total))
+        if res.get("received"):
+            ok_cnt += 1
+            st = "已重新定位" if res.get("localized") else "已接收，轻晃即可定位"
+            job.update(f"并发灌图中（{done_cnt}/{total}）：{sn} {st}", pct, f"完成灌图 -> {sn} ({st})")
+        else:
+            err = res.get("error", "")
+            job.update(f"并发灌图中（{done_cnt}/{total}）：{sn} 失败", pct, f"灌图失败 -> {sn}: {err}")
+
+    asyncio.run(
+        pc_map_server.push_map_to_trackers(
+            listen_ip,
+            ips,
+            map_dir,
+            send_tracker,
+            localize_timeout=55,
+            max_concurrency=max_concurrency,
+            cancelled=job.cancelled,
+            on_device_done=_on_done,
+        )
+    )
+    return ok_cnt
+
+
+def start_pc_evolve(fusion: bool, source_ip: str = "") -> dict:
+    connected = devices()
+    if not connected.get("mapSyncReady"):
+        return {"ok": False, "error": "桥接服务未就绪或未开启调试模式。"}
+    online = [d for d in connected["devices"] if d.get("track") in ("tracking", "lost")]
+    tracking = [d for d in online if d.get("positionValid")]
+    if not tracking:
+        return {"ok": False, "error": "至少需要一台正常定位中的追踪器。"}
+
+    def work(job: PcMapJob):
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        batch = MAP_BACKUP_ROOT / f"wifi-evolve-{ts}"
+        pull_targets = tracking if fusion else ([d for d in tracking if d["ip"] == source_ip] or [tracking[0]])
+
+        pulled_dirs = _pull_many_parallel(pull_targets, batch / "pulled", job, 0, 38, max_concurrency=10)
+        if job.cancelled.is_set():
+            return
+        if not pulled_dirs:
+            raise RuntimeError("未能从任何追踪器拉取到地图。")
+
+        if fusion:
+            job.update(f"正在融合 {len(pulled_dirs)} 台设备的地图…", 40, f"开始融合 {len(pulled_dirs)} 份地图")
+            fused_dir = batch / "fused"
+            mres = pc_map_merger.merge_same_origin_maps(
+                pulled_dirs,
+                fused_dir,
+                progress=lambda m: job.update(m, 45, m),
+            )
+            push_dir = fused_dir
+            map_id = mres["map_id"]
+            job.update(
+                f"融合完成：地图 {map_id}（{mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点，融合 {mres['sources_merged']} 台）",
+                50,
+                f"融合完成：+{mres['added_keyframes']}帧/+{mres['added_mappoints']}点 -> 共 {mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点",
+            )
+        else:
+            push_dir = pulled_dirs[0]
+            map_id = pc_map_merger.read_map_meta(push_dir)["map_id"]
+
+        push_targets = online if fusion else [d for d in online if d["ip"] != pull_targets[0]["ip"]]
+        ok_cnt = _push_many_parallel(push_targets, push_dir, map_id, job, 52, 98, max_concurrency=10)
+
+        mode_name = "融合更新" if fusion else "直接同步"
+        job.update(f"{mode_name}完成：成功灌入 {ok_cnt} / {len(push_targets)} 台设备。", 100, f"全部完成 ({ok_cnt}/{len(push_targets)})")
+
+    return _start_pc_map_job("evolve", work)
+
+
+def start_pc_pull() -> dict:
+    connected = devices()
+    tracking = [d for d in connected["devices"] if d.get("positionValid")]
+    if not tracking:
+        return {"ok": False, "error": "没有正常定位中的追踪器可供拉取。"}
+
+    def work(job: PcMapJob):
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        batch = MAP_BACKUP_ROOT / f"wifi-pull-{ts}"
+        pulled = _pull_many_parallel(tracking, batch, job, 0, 98, max_concurrency=10)
+        job.update(f"Wi-Fi 并发备份完成：成功 {len(pulled)} / {len(tracking)} 台。", 100, f"备份结束 ({len(pulled)}/{len(tracking)})")
+
+    return _start_pc_map_job("pull", work)
+
+
+def start_pc_push(map_dir_str: str, target: str) -> dict:
+    connected = devices()
+    if not connected.get("mapSyncReady"):
+        return {"ok": False, "error": "桥接服务未就绪或未开启调试模式。"}
+    map_dir = Path(map_dir_str)
+    try:
+        meta = pc_map_merger.read_map_meta(map_dir)
+    except Exception as exc:
+        return {"ok": False, "error": f"所选地图无效：{exc}"}
+    online = [d for d in connected["devices"] if d.get("track") in ("tracking", "lost")]
+    targets = online if target in ("", "all") else [d for d in online if d["ip"] == target]
+    if not targets:
+        return {"ok": False, "error": "没有可用的在线接收设备。"}
+
+    def work(job: PcMapJob):
+        ok = _push_many_parallel(targets, map_dir, meta["map_id"], job, 5, 98, max_concurrency=10)
+        job.update(f"Wi-Fi 并发灌图完成：成功 {ok} / {len(targets)} 台。", 100, f"灌图结束 ({ok}/{len(targets)})")
+
+    return _start_pc_map_job("push", work)
+
+
+def map_sync_active() -> bool:
+    return _map_sync is not None and _map_sync.state["active"]
+
+
+def send_tracker(ip, command):
+    code, reply = bridge("POST", f"/trackers/{ip}/raw", {"command": command})
+    if code != 200 or not reply.get("ok") or ip not in reply.get("sent", []):
+        raise RuntimeError(f"追踪器 {ip} 未收到命令 {command}。")
+
+
+def make_map_sync(source, receiver, localize_timeout=90):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect((receiver, 9005))
+            bridge_ip = route.getsockname()[0]
+    except OSError as exc:
+        raise RuntimeError("找不到电脑到接收端的局域网连接。") from exc
+    return LanMapSync(source, receiver, bridge_ip, send_tracker, localize_timeout)
+
+
+def start_map_sync(source: str, receiver: str) -> dict:
+    global _map_sync
+    try:
+        source = str(ipaddress.IPv4Address(source))
+        receiver = str(ipaddress.IPv4Address(receiver))
+    except ValueError:
+        return {"ok": False, "error": "请选择两台已连接的追踪器。"}
+    if source == receiver:
+        return {"ok": False, "error": "地图源和接收端必须是不同的追踪器。"}
+
+    with _lock:
+        if map_sync_active() or _service_job["busy"] or room_active():
+            return {"ok": False, "error": "请等待当前操作结束。"}
+        connected = devices()
+        if not connected.get("mapSyncReady"):
+            return {"ok": False, "error": "地图互传需要支持传图的桥接服务，并以调试模式运行。"}
+        by_ip = {d["ip"]: d for d in connected["devices"]}
+        if not by_ip.get(source, {}).get("positionValid"):
+            return {"ok": False, "error": "请让地图源正常追踪后再试。"}
+        if by_ip.get(receiver, {}).get("track") not in ("tracking", "lost"):
+            return {"ok": False, "error": "请唤醒接收端后再试。"}
+        try:
+            job = make_map_sync(source, receiver)
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
+        _map_sync = job
+        threading.Thread(target=job.run, daemon=True).start()
+        return {"ok": True, "id": job.id}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):  # quiet
+        pass
+
+    def _json(self, code: int, obj) -> None:
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > 4096:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+
+    def _local_only(self) -> bool:
+        # Refuse requests from other sites in a browser (they carry a foreign Origin).
+        origin = self.headers.get("Origin")
+        return origin in (None, f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}")
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            data = (HERE / "index.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == "/api/devices":
+            d = devices()
+            d["serviceJob"] = dict(_service_job)
+            with _lock:
+                d["mapSync"] = dict(_map_sync.state, id=_map_sync.id) if _map_sync is not None else {"active": False}
+                d["pcMapJob"] = dict(_pc_map_job.state) if _pc_map_job is not None else {"active": False, "text": "", "percent": 0, "logs": []}
+            self._json(200, d)
+        elif self.path == "/api/pc-maps":
+            with _lock:
+                job_state = dict(_pc_map_job.state) if _pc_map_job is not None else {"active": False, "text": "", "percent": 0, "logs": []}
+            self._json(200, {"ok": True, "maps": list_pc_maps(), "job": job_state})
+        elif self.path == "/api/mapbuild":
+            self._json(200, mapbuild_state())
+        elif self.path == "/api/usb/status":
+            self._json(200, usb_status())
+        else:
+            self._json(404, {"ok": False})
+
+    def do_POST(self):
+        if not self._local_only():
+            self._json(403, {"ok": False, "error": "forbidden"})
+            return
+        body = self._body()
+        if not isinstance(body, dict):
+            self._json(400, {"ok": False, "error": "无效的请求内容。"})
+            return
+        if self.path == "/api/poweroff":
+            target = str(body.get("target", "")).strip()
+            if not target:
+                self._json(400, {"ok": False, "error": "no target"})
+                return
+            with _lock:
+                if map_sync_active() or room_active():
+                    self._json(200, {"ok": False, "error": "请等待房间校准或地图分发结束。"})
+                    return
+                code, res = bridge("POST", f"/trackers/{target}/power-off")
+            self._json(200 if code == 200 else 400, res)
+        elif self.path == "/api/identify":
+            code, res = bridge("POST", f"/trackers/{body.get('target', '')}/identify", {"repeat": 3})
+            self._json(200 if code == 200 else 400, res)
+        elif self.path == "/api/service/start":
+            run_app("StartService", "-DebugLog")
+            self._json(200, {"ok": True})
+        elif self.path == "/api/service/stop":
+            with _lock:
+                if map_sync_active() or room_active():
+                    self._json(200, {"ok": False, "error": "请等待房间校准或地图分发结束。"})
+                    return
+                run_app("StopService")
+            self._json(200, {"ok": True})
+        elif self.path == "/api/map-sync/start":
+            if body.get("replace") is not True:
+                self._json(200, {"ok": False, "error": "需要确认覆盖接收端的地图。"})
+                return
+            self._json(200, start_map_sync(str(body.get("source", "")), str(body.get("receiver", ""))))
+        elif self.path == "/api/map-sync/cancel":
+            with _lock:
+                if map_sync_active() and body.get("id") == _map_sync.id:
+                    _map_sync.cancelled.set()
+            self._json(200, {"ok": True})
+        elif self.path == "/api/mapbuild/start":
+            ip = str(body.get("ip", "")).strip()
+            receivers = body.get("receivers", [])
+            if not isinstance(receivers, list) or any(not isinstance(address, str) for address in receivers):
+                self._json(400, {"ok": False, "error": "接收设备列表无效。"})
+                return
+            if receivers and body.get("replace") is not True:
+                self._json(200, {"ok": False, "error": "需要确认覆盖接收端的地图。"})
+                return
+            self._json(200, start_mapbuild(ip, bool(body.get("resume")), receivers) if ip else {"ok": False, "error": "请选择地图源。"})
+        elif self.path == "/api/mapbuild/cancel":
+            with _lock:
+                if room_active():
+                    _room.cancel()
+            self._json(200, {"ok": True})
+        elif self.path == "/api/pc-maps/evolve":
+            self._json(200, start_pc_evolve(bool(body.get("fusion", True)), str(body.get("source", "")).strip()))
+        elif self.path == "/api/pc-maps/pull":
+            self._json(200, start_pc_pull())
+        elif self.path == "/api/pc-maps/push":
+            self._json(200, start_pc_push(str(body.get("mapDir", "")).strip(), str(body.get("target", "all")).strip()))
+        elif self.path == "/api/pc-maps/cancel":
+            with _lock:
+                if pc_map_active():
+                    _pc_map_job.cancelled.set()
+            self._json(200, {"ok": True})
+        elif self.path == "/api/usb/apply-wifi":
+            self._json(200, usb_apply_wifi(body))
+        elif self.path == "/api/usb/restore-dongle":
+            self._json(200, usb_restore_dongle())
+        else:
+            self._json(404, {"ok": False})
+
+
+def main() -> int:
+    global motion
+    motion = MotionWatcher()
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"UTK Hub on http://127.0.0.1:{PORT}  (Ctrl+C to quit)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
