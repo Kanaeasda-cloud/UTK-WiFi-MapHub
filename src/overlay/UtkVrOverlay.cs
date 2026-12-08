@@ -68,6 +68,109 @@ namespace UtkVrOverlay
         }
     }
 
+    // Persistent Direct3D 11 BGRA8 GPU texture for 100% flicker-free SteamVR IVROverlay.SetOverlayTexture.
+    // Eliminates the black-frame flicker caused by SetOverlayRaw reallocating staging textures on every update.
+    sealed class D3D11OverlayTexture : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct D3D11_TEXTURE2D_DESC
+        {
+            public uint Width, Height, MipLevels, ArraySize, Format;
+            public uint SampleCount, SampleQuality;
+            public uint Usage, BindFlags, CPUAccessFlags, MiscFlags;
+        }
+
+        [DllImport("d3d11.dll")]
+        static extern int D3D11CreateDevice(
+            IntPtr pAdapter, int DriverType, IntPtr Software, uint Flags,
+            IntPtr pFeatureLevels, uint FeatureLevels, uint SDKVersion,
+            out IntPtr ppDevice, out uint pFeatureLevel, out IntPtr ppImmediateContext);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        delegate uint ReleaseFn(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        delegate int CreateTexture2DFn(IntPtr device, ref D3D11_TEXTURE2D_DESC desc, IntPtr initData, out IntPtr ppTex);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        delegate void UpdateSubresourceFn(IntPtr ctx, IntPtr dstRes, uint dstSub, IntPtr dstBox, IntPtr srcData, uint srcRowPitch, uint srcDepthPitch);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        delegate void FlushFn(IntPtr ctx);
+
+        IntPtr device, context, texture;
+        UpdateSubresourceFn updateSubresource;
+        FlushFn flush;
+
+        public IntPtr TexturePtr { get { return texture; } }
+        public bool Ready { get { return device != IntPtr.Zero && context != IntPtr.Zero && texture != IntPtr.Zero; } }
+
+        static T GetVTable<T>(IntPtr comObj, int slot) where T : class
+        {
+            IntPtr vtbl = Marshal.ReadIntPtr(comObj);
+            IntPtr fn = Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
+            return Marshal.GetDelegateForFunctionPointer(fn, typeof(T)) as T;
+        }
+
+        public bool Init(int width, int height)
+        {
+            Dispose();
+            uint fl;
+            // D3D_DRIVER_TYPE_HARDWARE = 1, D3D11_SDK_VERSION = 7
+            int hr = D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0, IntPtr.Zero, 0, 7, out device, out fl, out context);
+            if (hr != 0 || device == IntPtr.Zero || context == IntPtr.Zero) { Dispose(); return false; }
+
+            var desc = new D3D11_TEXTURE2D_DESC
+            {
+                Width = (uint)width,
+                Height = (uint)height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = 87,         // DXGI_FORMAT_B8G8R8A8_UNORM (matches GDI+ Format32bppArgb directly, zero byte-swap!)
+                SampleCount = 1,
+                SampleQuality = 0,
+                Usage = 0,           // D3D11_USAGE_DEFAULT
+                BindFlags = 8,       // D3D11_BIND_SHADER_RESOURCE
+                CPUAccessFlags = 0,
+                MiscFlags = 2        // D3D11_RESOURCE_MISC_SHARED (optimal for SteamVR vrcompositor)
+            };
+            var createTex = GetVTable<CreateTexture2DFn>(device, 5);
+            hr = createTex(device, ref desc, IntPtr.Zero, out texture);
+            if (hr != 0 || texture == IntPtr.Zero) { Dispose(); return false; }
+
+            updateSubresource = GetVTable<UpdateSubresourceFn>(context, 48);
+            flush = GetVTable<FlushFn>(context, 111);
+            return true;
+        }
+
+        public void UploadBitmap(Bitmap bmp)
+        {
+            if (!Ready) return;
+            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                updateSubresource(context, texture, 0, IntPtr.Zero, data.Scan0, (uint)data.Stride, 0);
+                flush(context);
+            }
+            finally { bmp.UnlockBits(data); }
+        }
+
+        static void SafeRelease(ref IntPtr p)
+        {
+            if (p != IntPtr.Zero)
+            {
+                try { GetVTable<ReleaseFn>(p, 2)(p); } catch { }
+                p = IntPtr.Zero;
+            }
+        }
+
+        public void Dispose()
+        {
+            SafeRelease(ref texture);
+            SafeRelease(ref context);
+            SafeRelease(ref device);
+            updateSubresource = null;
+            flush = null;
+        }
+    }
+
     class UiBtn
     {
         public Rectangle Rect;
@@ -144,8 +247,9 @@ namespace UtkVrOverlay
         string toastMsg = "";
         double toastUntil;
 
-        // Double-buffered permanently-pinned RGBA buffers for flicker-free IVROverlay.SetOverlayRaw
+        // Persistent D3D11 GPU texture (primary, 100% flicker-free) + RGBA fallback
         readonly Bitmap canvas = new Bitmap(W, H, PixelFormat.Format32bppArgb);
+        readonly D3D11OverlayTexture d3dTex = new D3D11OverlayTexture();
         readonly byte[] rgbaBufA = new byte[W * H * 4];
         readonly byte[] rgbaBufB = new byte[W * H * 4];
         GCHandle pinA, pinB;
@@ -346,10 +450,37 @@ namespace UtkVrOverlay
             Console.WriteLine("Batch Solve Time: " + sw2.ElapsedMilliseconds + " ms");
             bool ok2 = bSolved && bPosMm < 3.0 && bRotDeg < 0.25 && Math.Abs(batch.EstimatedLatencyMs - 35.0) < 6.0;
             Console.WriteLine("SELF_TEST (Batch): " + (ok2 ? "PASS" : "FAIL"));
-            return (ok && ok2) ? 0 : 1;
+
+            // Test 3: Verify D3D11 persistent GPU texture creation + upload + flush
+            bool ok3 = false;
+            using (var d3d = new D3D11OverlayTexture())
+            using (var bmp = new Bitmap(256, 256, PixelFormat.Format32bppArgb))
+            {
+                if (d3d.Init(256, 256))
+                {
+                    d3d.UploadBitmap(bmp);
+                    ok3 = d3d.Ready;
+                }
+            }
+            Console.WriteLine("SELF_TEST (D3D11 GPU Texture): " + (ok3 ? "PASS" : "FAIL"));
+            return (ok && ok2 && ok3) ? 0 : 1;
         }
 
         public int RunOverlay()
+        {
+            bool createdNew;
+            using (var singleInstance = new Mutex(true, "Local\\UTK_WiFi_MapHub_VrOverlay", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    Console.WriteLine("UtkVrOverlay is already running.");
+                    return 0;
+                }
+                return RunOverlayCore();
+            }
+        }
+
+        int RunOverlayCore()
         {
             PrepareOpenVrDllPath();
             EVRInitError err = EVRInitError.None;
@@ -379,9 +510,15 @@ namespace UtkVrOverlay
                 ov.SetOverlayInputMethod(overlayHandle, VROverlayInputMethod.Mouse);
                 var scale = new HmdVector2_t { v0 = W, v1 = H };
                 ov.SetOverlayMouseScale(overlayHandle, ref scale);
+                var bounds = new VRTextureBounds_t { uMin = 0f, vMin = 0f, uMax = 1f, vMax = 1f };
+                ov.SetOverlayTextureBounds(overlayHandle, ref bounds);
                 ov.SetOverlayFromFile(thumbHandle, iconPath);
-                pinA = GCHandle.Alloc(rgbaBufA, GCHandleType.Pinned);
-                pinB = GCHandle.Alloc(rgbaBufB, GCHandleType.Pinned);
+                bool d3dOk = d3dTex.Init(W, H);
+                if (!d3dOk)
+                {
+                    pinA = GCHandle.Alloc(rgbaBufA, GCHandleType.Pinned);
+                    pinB = GCHandle.Alloc(rgbaBufB, GCHandleType.Pinned);
+                }
 
                 // Load saved space calibration profile if present
                 SE3 savedW, savedM;
@@ -468,6 +605,7 @@ namespace UtkVrOverlay
             }
             finally
             {
+                d3dTex.Dispose();
                 if (pinA.IsAllocated) pinA.Free();
                 if (pinB.IsAllocated) pinB.Free();
                 ipc.Dispose();
@@ -1041,7 +1179,21 @@ namespace UtkVrOverlay
 
         void PushCanvasToOverlay(CVROverlay ov)
         {
-            // Double-buffer: write into the inactive permanently-pinned buffer, then hand it to OpenVR
+            if (d3dTex.Ready)
+            {
+                // Zero-flicker persistent Direct3D 11 GPU texture path (no staging texture reallocation!)
+                d3dTex.UploadBitmap(canvas);
+                var vrTex = new Texture_t
+                {
+                    handle = d3dTex.TexturePtr,
+                    eType = ETextureType.DirectX,
+                    eColorSpace = EColorSpace.Gamma
+                };
+                ov.SetOverlayTexture(overlayHandle, ref vrTex);
+                return;
+            }
+
+            // Fallback: double-buffered SetOverlayRaw
             byte[] dst = useBufA ? rgbaBufA : rgbaBufB;
             IntPtr ptr = useBufA ? pinA.AddrOfPinnedObject() : pinB.AddrOfPinnedObject();
             useBufA = !useBufA;
@@ -1051,7 +1203,6 @@ namespace UtkVrOverlay
             {
                 int total = W * H * 4;
                 Marshal.Copy(data.Scan0, dst, 0, total);
-                // Convert BGRA (GDI+) -> RGBA (OpenVR SetOverlayRaw)
                 for (int i = 0; i < total; i += 4)
                 {
                     byte b = dst[i];

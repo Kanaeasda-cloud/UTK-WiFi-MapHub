@@ -1108,81 +1108,86 @@ namespace UtkVrOverlay
         }
     }
 
-    // Binary-exact Named Pipe client for OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)
+    // Thread-safe binary-exact Named Pipe client for OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)
     public class SpaceCalIpcClient : IDisposable
     {
         const string PipeName = "OpenVRSpaceCalibratorDriver";
+        readonly object sync = new object();
         NamedPipeClientStream pipe;
-        public bool Connected { get { return pipe != null && pipe.IsConnected; } }
+        public bool Connected { get { lock (sync) { return pipe != null && pipe.IsConnected; } } }
         public uint DriverVersion { get; private set; }
         public string LastError { get; private set; }
 
         public bool EnsureConnected()
         {
-            if (Connected) return true;
-            Disconnect();
-            try
+            lock (sync)
             {
-                pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
-                pipe.Connect(200);
-                // Handshake: Request { type = 1 (RequestHandshake) } (80 bytes)
-                byte[] req = new byte[80];
-                BitConverter.GetBytes((int)1).CopyTo(req, 0);
-                pipe.Write(req, 0, req.Length);
-                pipe.Flush();
-                byte[] resp = new byte[8];
-                int n = ReadExact(resp, 8);
-                if (n == 8 && BitConverter.ToInt32(resp, 0) == 1)
+                if (pipe != null && pipe.IsConnected) return true;
+                DisconnectUnlocked();
+                try
                 {
-                    DriverVersion = BitConverter.ToUInt32(resp, 4);
-                    LastError = "";
-                    return true;
+                    pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
+                    pipe.Connect(200);
+                    byte[] req = new byte[80];
+                    BitConverter.GetBytes((int)1).CopyTo(req, 0);
+                    pipe.Write(req, 0, req.Length);
+                    pipe.Flush();
+                    byte[] resp = new byte[8];
+                    int n = ReadExact(resp, 8);
+                    if (n == 8 && BitConverter.ToInt32(resp, 0) == 1)
+                    {
+                        DriverVersion = BitConverter.ToUInt32(resp, 4);
+                        LastError = "";
+                        return true;
+                    }
+                    LastError = "SpaceCalibrator 驱动握手响应异常";
+                    DisconnectUnlocked();
+                    return false;
                 }
-                LastError = "SpaceCalibrator 驱动握手响应异常";
-                Disconnect();
-                return false;
-            }
-            catch (Exception ex)
-            {
-                LastError = ex.Message;
-                Disconnect();
-                return false;
+                catch (Exception ex)
+                {
+                    LastError = ex.Message;
+                    DisconnectUnlocked();
+                    return false;
+                }
             }
         }
 
         public bool SetDeviceTransform(uint openVrId, bool enabled, SE3 transform, double scale = 1.0)
         {
-            if (!EnsureConnected()) return false;
-            try
+            lock (sync)
             {
-                // Exact x64 C++ layout of protocol::Request (80 bytes)
-                byte[] req = new byte[80];
-                BitConverter.GetBytes((int)2).CopyTo(req, 0);          // RequestSetDeviceTransform
-                BitConverter.GetBytes(openVrId).CopyTo(req, 8);        // openVRID
-                req[12] = (byte)(enabled ? 1 : 0);                     // enabled
-                req[13] = 1;                                           // updateTranslation
-                req[14] = 1;                                           // updateRotation
-                req[15] = 1;                                           // updateScale
-                BitConverter.GetBytes(transform.T.X).CopyTo(req, 16);
-                BitConverter.GetBytes(transform.T.Y).CopyTo(req, 24);
-                BitConverter.GetBytes(transform.T.Z).CopyTo(req, 32);
-                BitConverter.GetBytes(transform.R.W).CopyTo(req, 40);  // HmdQuaternion_t: w, x, y, z
-                BitConverter.GetBytes(transform.R.X).CopyTo(req, 48);
-                BitConverter.GetBytes(transform.R.Y).CopyTo(req, 56);
-                BitConverter.GetBytes(transform.R.Z).CopyTo(req, 64);
-                BitConverter.GetBytes(scale).CopyTo(req, 72);
+                if (!EnsureConnected()) return false;
+                try
+                {
+                    byte[] req = new byte[80];
+                    BitConverter.GetBytes((int)2).CopyTo(req, 0);          // RequestSetDeviceTransform
+                    BitConverter.GetBytes(openVrId).CopyTo(req, 8);        // openVRID
+                    req[12] = (byte)(enabled ? 1 : 0);                     // enabled
+                    req[13] = 1;                                           // updateTranslation
+                    req[14] = 1;                                           // updateRotation
+                    req[15] = 1;                                           // updateScale
+                    BitConverter.GetBytes(transform.T.X).CopyTo(req, 16);
+                    BitConverter.GetBytes(transform.T.Y).CopyTo(req, 24);
+                    BitConverter.GetBytes(transform.T.Z).CopyTo(req, 32);
+                    BitConverter.GetBytes(transform.R.W).CopyTo(req, 40);  // HmdQuaternion_t: w, x, y, z
+                    BitConverter.GetBytes(transform.R.X).CopyTo(req, 48);
+                    BitConverter.GetBytes(transform.R.Y).CopyTo(req, 56);
+                    BitConverter.GetBytes(transform.R.Z).CopyTo(req, 64);
+                    BitConverter.GetBytes(scale).CopyTo(req, 72);
 
-                pipe.Write(req, 0, req.Length);
-                pipe.Flush();
-                byte[] resp = new byte[8];
-                int n = ReadExact(resp, 8);
-                return n == 8 && BitConverter.ToInt32(resp, 0) == 2;   // ResponseSuccess
-            }
-            catch (Exception ex)
-            {
-                LastError = ex.Message;
-                Disconnect();
-                return false;
+                    pipe.Write(req, 0, req.Length);
+                    pipe.Flush();
+                    byte[] resp = new byte[8];
+                    int n = ReadExact(resp, 8);
+                    return n == 8 && BitConverter.ToInt32(resp, 0) == 2;   // ResponseSuccess
+                }
+                catch (Exception ex)
+                {
+                    LastError = ex.Message;
+                    DisconnectUnlocked();
+                    return false;
+                }
             }
         }
 
@@ -1198,12 +1203,13 @@ namespace UtkVrOverlay
             return off;
         }
 
-        public void Disconnect()
+        void DisconnectUnlocked()
         {
             try { if (pipe != null) pipe.Dispose(); } catch { }
             pipe = null;
         }
 
+        public void Disconnect() { lock (sync) { DisconnectUnlocked(); } }
         public void Dispose() { Disconnect(); }
     }
 
