@@ -1,0 +1,921 @@
+// Max-optimized Continuous Space Calibration Engine for VIVE Ultimate Trackers + OpenVR-SpaceCalibratorDriver.
+// Solves Hand-Eye SE(3) x SE(3) (P_ref * T_mount = T_world * P_target) using:
+//   1. Velocity gating & spatial-angular diversity reservoir (64 diverse keyframes)
+//   2. Closed-form Horn/axis-alignment rotation + exact 6x6 linear translation initialization
+//   3. 12-DOF Levenberg-Marquardt nonlinear refinement with Huber IRLS outlier rejection
+//   4. Adaptive dual-rate SLERP/LERP smoothing + instant tracking-loss freeze
+//   5. Binary-compatible Named Pipe IPC to OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace UtkVrOverlay
+{
+    public struct Vec3
+    {
+        public double X, Y, Z;
+        public Vec3(double x, double y, double z) { X = x; Y = y; Z = z; }
+        public static Vec3 Zero { get { return new Vec3(0, 0, 0); } }
+        public double NormSq() { return X * X + Y * Y + Z * Z; }
+        public double Norm() { return Math.Sqrt(NormSq()); }
+        public Vec3 Normalized() { double n = Norm(); return n > 1e-12 ? new Vec3(X / n, Y / n, Z / n) : Zero; }
+        public static Vec3 operator +(Vec3 a, Vec3 b) { return new Vec3(a.X + b.X, a.Y + b.Y, a.Z + b.Z); }
+        public static Vec3 operator -(Vec3 a, Vec3 b) { return new Vec3(a.X - b.X, a.Y - b.Y, a.Z - b.Z); }
+        public static Vec3 operator -(Vec3 a) { return new Vec3(-a.X, -a.Y, -a.Z); }
+        public static Vec3 operator *(Vec3 a, double s) { return new Vec3(a.X * s, a.Y * s, a.Z * s); }
+        public static Vec3 operator *(double s, Vec3 a) { return new Vec3(a.X * s, a.Y * s, a.Z * s); }
+        public static double Dot(Vec3 a, Vec3 b) { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; }
+        public static Vec3 Cross(Vec3 a, Vec3 b)
+        {
+            return new Vec3(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X);
+        }
+    }
+
+    public struct Quat
+    {
+        public double W, X, Y, Z;
+        public Quat(double w, double x, double y, double z) { W = w; X = x; Y = y; Z = z; }
+        public static Quat Identity { get { return new Quat(1, 0, 0, 0); } }
+
+        public Quat Normalized()
+        {
+            double n = Math.Sqrt(W * W + X * X + Y * Y + Z * Z);
+            if (n < 1e-12) return Identity;
+            double s = W < 0 ? -1.0 / n : 1.0 / n;
+            return new Quat(W * s, X * s, Y * s, Z * s);
+        }
+
+        public Quat Conjugate() { return new Quat(W, -X, -Y, -Z); }
+
+        public static Quat operator *(Quat a, Quat b)
+        {
+            return new Quat(
+                a.W * b.W - a.X * b.X - a.Y * b.Y - a.Z * b.Z,
+                a.W * b.X + a.X * b.W + a.Y * b.Z - a.Z * b.Y,
+                a.W * b.Y - a.X * b.Z + a.Y * b.W + a.Z * b.X,
+                a.W * b.Z + a.X * b.Y - a.Y * b.X + a.Z * b.W
+            ).Normalized();
+        }
+
+        public Vec3 Rotate(Vec3 v)
+        {
+            Vec3 u = new Vec3(X, Y, Z);
+            Vec3 t = 2.0 * Vec3.Cross(u, v);
+            return v + W * t + Vec3.Cross(u, t);
+        }
+
+        public static Quat Exp(Vec3 rotVec)
+        {
+            double theta = rotVec.Norm();
+            if (theta < 1e-10) return new Quat(1.0, 0.5 * rotVec.X, 0.5 * rotVec.Y, 0.5 * rotVec.Z).Normalized();
+            double half = 0.5 * theta;
+            double s = Math.Sin(half) / theta;
+            return new Quat(Math.Cos(half), rotVec.X * s, rotVec.Y * s, rotVec.Z * s).Normalized();
+        }
+
+        public Vec3 Log()
+        {
+            Quat q = Normalized();
+            double sinHalf = Math.Sqrt(q.X * q.X + q.Y * q.Y + q.Z * q.Z);
+            if (sinHalf < 1e-10) return new Vec3(2.0 * q.X, 2.0 * q.Y, 2.0 * q.Z);
+            double theta = 2.0 * Math.Atan2(sinHalf, q.W);
+            double k = theta / sinHalf;
+            return new Vec3(q.X * k, q.Y * k, q.Z * k);
+        }
+
+        public static double AngleDeg(Quat a, Quat b)
+        {
+            double d = Math.Abs(a.W * b.W + a.X * b.X + a.Y * b.Y + a.Z * b.Z);
+            if (d > 1.0) d = 1.0;
+            return 2.0 * Math.Acos(d) * (180.0 / Math.PI);
+        }
+
+        public static Quat Slerp(Quat a, Quat b, double t)
+        {
+            double dot = a.W * b.W + a.X * b.X + a.Y * b.Y + a.Z * b.Z;
+            if (dot < 0.0) { b = new Quat(-b.W, -b.X, -b.Y, -b.Z); dot = -dot; }
+            if (dot > 0.9995)
+            {
+                return new Quat(
+                    a.W + t * (b.W - a.W), a.X + t * (b.X - a.X),
+                    a.Y + t * (b.Y - a.Y), a.Z + t * (b.Z - a.Z)).Normalized();
+            }
+            double theta0 = Math.Acos(dot);
+            double theta = theta0 * t;
+            double s0 = Math.Cos(theta) - dot * Math.Sin(theta) / Math.Sin(theta0);
+            double s1 = Math.Sin(theta) / Math.Sin(theta0);
+            return new Quat(s0 * a.W + s1 * b.W, s0 * a.X + s1 * b.X, s0 * a.Y + s1 * b.Y, s0 * a.Z + s1 * b.Z).Normalized();
+        }
+
+        public static Quat FromMatrix34(float m00, float m01, float m02, float m10, float m11, float m12, float m20, float m21, float m22)
+        {
+            double tr = m00 + m11 + m22;
+            double w, x, y, z;
+            if (tr > 0)
+            {
+                double s = Math.Sqrt(tr + 1.0) * 2.0;
+                w = 0.25 * s; x = (m21 - m12) / s; y = (m02 - m20) / s; z = (m10 - m01) / s;
+            }
+            else if (m00 > m11 && m00 > m22)
+            {
+                double s = Math.Sqrt(1.0 + m00 - m11 - m22) * 2.0;
+                w = (m21 - m12) / s; x = 0.25 * s; y = (m01 + m10) / s; z = (m02 + m20) / s;
+            }
+            else if (m11 > m22)
+            {
+                double s = Math.Sqrt(1.0 + m11 - m00 - m22) * 2.0;
+                w = (m02 - m20) / s; x = (m01 + m10) / s; y = 0.25 * s; z = (m12 + m21) / s;
+            }
+            else
+            {
+                double s = Math.Sqrt(1.0 + m22 - m00 - m11) * 2.0;
+                w = (m10 - m01) / s; x = (m02 + m20) / s; y = (m12 + m21) / s; z = 0.25 * s;
+            }
+            return new Quat(w, x, y, z).Normalized();
+        }
+
+        public Vec3 ToEulerDeg()
+        {
+            // Yaw (Y), Pitch (X), Roll (Z) for human display
+            double sinp = 2.0 * (W * X - Y * Z);
+            double pitch = Math.Abs(sinp) >= 1.0 ? Math.Sign(sinp) * 90.0 : Math.Asin(sinp) * (180.0 / Math.PI);
+            double yaw = Math.Atan2(2.0 * (W * Y + X * Z), 1.0 - 2.0 * (X * X + Y * Y)) * (180.0 / Math.PI);
+            double roll = Math.Atan2(2.0 * (W * Z + X * Y), 1.0 - 2.0 * (X * X + Z * Z)) * (180.0 / Math.PI);
+            return new Vec3(yaw, pitch, roll);
+        }
+    }
+
+    public struct SE3
+    {
+        public Quat R;
+        public Vec3 T;
+        public SE3(Quat r, Vec3 t) { R = r.Normalized(); T = t; }
+        public static SE3 Identity { get { return new SE3(Quat.Identity, Vec3.Zero); } }
+        public SE3 Inverse()
+        {
+            Quat ri = R.Conjugate();
+            return new SE3(ri, ri.Rotate(-T));
+        }
+        public static SE3 operator *(SE3 a, SE3 b)
+        {
+            return new SE3(a.R * b.R, a.R.Rotate(b.T) + a.T);
+        }
+        public static SE3 Blend(SE3 a, SE3 b, double alpha)
+        {
+            return new SE3(Quat.Slerp(a.R, b.R, alpha), a.T * (1.0 - alpha) + b.T * alpha);
+        }
+    }
+
+    static class LinearMath
+    {
+        // Exact symmetric 4x4 Jacobi eigensolver returning the eigenvector of the largest eigenvalue
+        public static double[] LargestEigenvector4x4(double[,] m)
+        {
+            double[,] a = (double[,])m.Clone();
+            double[,] v = new double[4, 4];
+            for (int i = 0; i < 4; i++) v[i, i] = 1.0;
+
+            for (int sweep = 0; sweep < 40; sweep++)
+            {
+                double maxOff = 0;
+                int p = 0, q = 1;
+                for (int i = 0; i < 4; i++)
+                    for (int j = i + 1; j < 4; j++)
+                        if (Math.Abs(a[i, j]) > maxOff) { maxOff = Math.Abs(a[i, j]); p = i; q = j; }
+                if (maxOff < 1e-13) break;
+
+                double diff = a[q, q] - a[p, p];
+                double t;
+                if (Math.Abs(a[p, q]) < Math.Abs(diff) * 1e-18) t = a[p, q] / diff;
+                else
+                {
+                    double phi = diff / (2.0 * a[p, q]);
+                    t = 1.0 / (Math.Abs(phi) + Math.Sqrt(phi * phi + 1.0));
+                    if (phi < 0) t = -t;
+                }
+                double c = 1.0 / Math.Sqrt(1.0 + t * t);
+                double s = t * c;
+                double tau = s / (1.0 + c);
+                double h = t * a[p, q];
+                a[p, p] -= h; a[q, q] += h; a[p, q] = a[q, p] = 0.0;
+                for (int r = 0; r < 4; r++)
+                {
+                    if (r == p || r == q) continue;
+                    double arp = a[r, p], arq = a[r, q];
+                    a[r, p] = a[p, r] = arp - s * (arq + tau * arp);
+                    a[r, q] = a[q, r] = arq + s * (arp - tau * arq);
+                }
+                for (int r = 0; r < 4; r++)
+                {
+                    double vrp = v[r, p], vrq = v[r, q];
+                    v[r, p] = vrp - s * (vrq + tau * vrp);
+                    v[r, q] = vrq + s * (vrp - tau * vrq);
+                }
+            }
+            int best = 0;
+            for (int i = 1; i < 4; i++) if (a[i, i] > a[best, best]) best = i;
+            return new[] { v[0, best], v[1, best], v[2, best], v[3, best] };
+        }
+
+        // Horn's closed-form optimal rotation R maximizing sum_i w_i * dot(dst_i, R * src_i)
+        public static Quat SolveHornRotation(List<Vec3> src, List<Vec3> dst, List<double> weights)
+        {
+            double Sxx = 0, Sxy = 0, Sxz = 0, Syx = 0, Syy = 0, Syz = 0, Szx = 0, Szy = 0, Szz = 0;
+            for (int i = 0; i < src.Count; i++)
+            {
+                double w = weights != null ? weights[i] : 1.0;
+                Vec3 a = src[i], b = dst[i];
+                Sxx += w * a.X * b.X; Sxy += w * a.X * b.Y; Sxz += w * a.X * b.Z;
+                Syx += w * a.Y * b.X; Syy += w * a.Y * b.Y; Syz += w * a.Y * b.Z;
+                Szx += w * a.Z * b.X; Szy += w * a.Z * b.Y; Szz += w * a.Z * b.Z;
+            }
+            double[,] N = new double[4, 4]
+            {
+                { Sxx + Syy + Szz, Syz - Szy,       Szx - Sxz,       Sxy - Syx       },
+                { Syz - Szy,       Sxx - Syy - Szz, Sxy + Syx,       Szx + Sxz       },
+                { Szx - Sxz,       Sxy + Syx,      -Sxx + Syy - Szz, Syz + Szy       },
+                { Sxy - Syx,       Szx + Sxz,       Syz + Szy,      -Sxx - Syy + Szz }
+            };
+            double[] e = LargestEigenvector4x4(N);
+            return new Quat(e[0], e[1], e[2], e[3]).Normalized();
+        }
+
+        // Markley weighted quaternion mean (exact principal eigenvector of sum w_i q_i q_i^T)
+        public static Quat MeanQuat(List<Quat> qs, List<double> weights)
+        {
+            double[,] M = new double[4, 4];
+            for (int i = 0; i < qs.Count; i++)
+            {
+                double w = weights != null ? weights[i] : 1.0;
+                double[] q = { qs[i].W, qs[i].X, qs[i].Y, qs[i].Z };
+                for (int r = 0; r < 4; r++)
+                    for (int c = 0; c < 4; c++)
+                        M[r, c] += w * q[r] * q[c];
+            }
+            double[] e = LargestEigenvector4x4(M);
+            return new Quat(e[0], e[1], e[2], e[3]).Normalized();
+        }
+
+        // Dense Gaussian elimination with partial pivoting for small symmetric/regular systems (6x6 or 12x12)
+        public static bool SolveLinear(double[,] A, double[] b, out double[] x)
+        {
+            int n = b.Length;
+            double[,] M = new double[n, n + 1];
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = 0; j < n; j++) M[i, j] = A[i, j];
+                M[i, n] = b[i];
+            }
+            for (int col = 0; col < n; col++)
+            {
+                int piv = col;
+                double maxV = Math.Abs(M[col, col]);
+                for (int r = col + 1; r < n; r++)
+                    if (Math.Abs(M[r, col]) > maxV) { maxV = Math.Abs(M[r, col]); piv = r; }
+                if (maxV < 1e-12) { x = null; return false; }
+                if (piv != col)
+                    for (int c = col; c <= n; c++) { double tmp = M[col, c]; M[col, c] = M[piv, c]; M[piv, c] = tmp; }
+                double diag = M[col, col];
+                for (int r = col + 1; r < n; r++)
+                {
+                    double f = M[r, col] / diag;
+                    if (f == 0) continue;
+                    for (int c = col; c <= n; c++) M[r, c] -= f * M[col, c];
+                }
+            }
+            x = new double[n];
+            for (int i = n - 1; i >= 0; i--)
+            {
+                double sum = M[i, n];
+                for (int j = i + 1; j < n; j++) sum -= M[i, j] * x[j];
+                x[i] = sum / M[i, i];
+            }
+            return true;
+        }
+    }
+
+    public struct CalSample
+    {
+        public SE3 RefPose;     // HMD (or reference controller) in Playspace
+        public SE3 TargetPose;  // Raw (pre-SpaceCal) UTK pose in UTK SLAM space
+        public double TimeSec;
+    }
+
+    public class ContinuousCalEngine
+    {
+        public const int MaxSamples = 64;
+        const double MinPosStepM = 0.025;      // 2.5 cm spatial diversity threshold
+        const double MinRotStepDeg = 4.0;      // 4 deg angular diversity threshold
+        const double MaxAngVelDegS = 220.0;    // Velocity gate: reject fast-turn latency skew
+        const double MaxLinVelMS = 3.0;
+        const double HuberPosM = 0.015;        // 1.5 cm Huber robust threshold
+        const double HuberRotRad = 0.026;      // ~1.5 deg Huber robust threshold
+        const double RotWeight = 0.35;         // Balance 1 rad ~ 0.35 m in joint residual
+
+        readonly List<CalSample> reservoir = new List<CalSample>(MaxSamples);
+        bool hasLastRaw;
+        SE3 lastRefRaw;
+        double lastRawTime;
+        double invalidUntilTime;
+        int driftStreak;
+        int replaceCursor;
+
+        public SE3 WorldTransform { get; private set; }
+        public SE3 MountTransform { get; private set; }
+        public bool HasValidSolution { get; private set; }
+        public double RmsPosMm { get; private set; }
+        public double RmsRotDeg { get; private set; }
+        public int SampleCount { get { return reservoir.Count; } }
+        public double MaxAngleSpanDeg { get; private set; }
+        public string StatusText { get; private set; }
+
+        public ContinuousCalEngine()
+        {
+            WorldTransform = SE3.Identity;
+            MountTransform = SE3.Identity;
+            StatusText = "等待采集样本（请佩戴头显缓慢环顾）";
+        }
+
+        public void LoadProfile(SE3 world, SE3 mount)
+        {
+            WorldTransform = world;
+            MountTransform = mount;
+            HasValidSolution = true;
+            StatusText = "已加载上次校准配置，持续微调中";
+        }
+
+        public void Reset(bool keepTransform)
+        {
+            reservoir.Clear();
+            hasLastRaw = false;
+            driftStreak = 0;
+            replaceCursor = 0;
+            MaxAngleSpanDeg = 0;
+            if (!keepTransform)
+            {
+                WorldTransform = SE3.Identity;
+                MountTransform = SE3.Identity;
+                HasValidSolution = false;
+                RmsPosMm = 0;
+                RmsRotDeg = 0;
+            }
+            StatusText = keepTransform ? "样本已清空，保持当前校准并重新采样" : "已重置，请缓慢转动头部收集样本";
+        }
+
+        public void NotifyTrackingInvalid(double nowSec)
+        {
+            hasLastRaw = false;
+            invalidUntilTime = nowSec + 0.5;
+            if (HasValidSolution) StatusText = "追踪短暂丢失，已冻结当前校准防止跳变";
+        }
+
+        // Feed one synchronized pair of (refPose, rawTargetPose). Returns true if a new solve updated WorldTransform.
+        public bool Feed(SE3 refPose, SE3 rawTargetPose, double nowSec, bool forceSolve)
+        {
+            if (nowSec < invalidUntilTime) return false;
+
+            // 1. Velocity gate to avoid Wi-Fi pose latency skew during whip turns
+            if (hasLastRaw)
+            {
+                double dt = nowSec - lastRawTime;
+                if (dt > 0.002 && dt < 0.5)
+                {
+                    double angVel = Quat.AngleDeg(lastRefRaw.R, refPose.R) / dt;
+                    double linVel = (refPose.T - lastRefRaw.T).Norm() / dt;
+                    if (angVel > MaxAngVelDegS || linVel > MaxLinVelMS)
+                    {
+                        lastRefRaw = refPose;
+                        lastRawTime = nowSec;
+                        return false;
+                    }
+                }
+            }
+            lastRefRaw = refPose;
+            lastRawTime = nowSec;
+            hasLastRaw = true;
+
+            // 2. Spatial-angular diversity filter
+            bool accept = reservoir.Count == 0;
+            if (!accept)
+            {
+                var prev = reservoir[reservoir.Count - 1];
+                double dPos = (refPose.T - prev.RefPose.T).Norm();
+                double dRot = Quat.AngleDeg(refPose.R, prev.RefPose.R);
+                if (dPos >= MinPosStepM || dRot >= MinRotStepDeg) accept = true;
+            }
+            if (!accept && !forceSolve) return false;
+
+            if (accept)
+            {
+                var sample = new CalSample { RefPose = refPose, TargetPose = rawTargetPose, TimeSec = nowSec };
+                if (reservoir.Count < MaxSamples)
+                {
+                    reservoir.Add(sample);
+                }
+                else
+                {
+                    // Replace the sample closest in pose to the new sample (or round-robin) to preserve wide angular span
+                    int bestIdx = replaceCursor % MaxSamples;
+                    double bestDist = double.MaxValue;
+                    for (int i = 0; i < reservoir.Count; i++)
+                    {
+                        double d = (reservoir[i].RefPose.T - refPose.T).Norm() * 20.0 + Quat.AngleDeg(reservoir[i].RefPose.R, refPose.R);
+                        if (d < bestDist) { bestDist = d; bestIdx = i; }
+                    }
+                    reservoir[bestIdx] = sample;
+                    replaceCursor = (bestIdx + 1) % MaxSamples;
+                }
+            }
+
+            if (reservoir.Count < 10)
+            {
+                StatusText = "采集中 (" + reservoir.Count + "/10)… 请缓慢左右上下转动头部";
+                return false;
+            }
+
+            return SolveAndUpdate(forceSolve);
+        }
+
+        bool SolveAndUpdate(bool forceSnap)
+        {
+            // Check angular span (need >= 18 deg rotation diversity to uniquely determine Hand-Eye)
+            double maxSpan = 0;
+            int n = reservoir.Count;
+            for (int i = 0; i < n; i += Math.Max(1, n / 16))
+                for (int j = i + 1; j < n; j += Math.Max(1, n / 16))
+                {
+                    double ang = Quat.AngleDeg(reservoir[i].RefPose.R, reservoir[j].RefPose.R);
+                    if (ang > maxSpan) maxSpan = ang;
+                }
+            MaxAngleSpanDeg = maxSpan;
+            if (maxSpan < 18.0)
+            {
+                StatusText = "转动幅度不足 (" + maxSpan.ToString("F0") + "°/18°)，请再多转一点头";
+                return false;
+            }
+
+            SE3 initW, initM;
+            if (HasValidSolution && !forceSnap)
+            {
+                initW = WorldTransform;
+                initM = MountTransform;
+            }
+            else
+            {
+                if (!SolveClosedFormInitial(out initW, out initM))
+                {
+                    StatusText = "等待更多旋转视角以锁定初始校准…";
+                    return false;
+                }
+            }
+
+            // Nonlinear 12-DOF Levenberg-Marquardt with Huber IRLS
+            SE3 candW, candM;
+            double rmsPos, rmsRot;
+            if (!RefineLevenbergMarquardt(initW, initM, out candW, out candM, out rmsPos, out rmsRot))
+                return false;
+
+            // Quality gate
+            if (rmsPos > 0.065 || rmsRot > 5.0)
+            {
+                // If warm-start got stuck after big drift, retry from fresh closed-form init
+                if (HasValidSolution && !forceSnap && SolveClosedFormInitial(out initW, out initM) &&
+                    RefineLevenbergMarquardt(initW, initM, out candW, out candM, out rmsPos, out rmsRot) &&
+                    rmsPos <= 0.065 && rmsRot <= 5.0)
+                {
+                    // recovered from fresh init
+                }
+                else
+                {
+                    StatusText = "样本残差偏高 (" + (rmsPos * 1000.0).ToString("F1") + "mm)，继续采样中…";
+                    return false;
+                }
+            }
+
+            RmsPosMm = rmsPos * 1000.0;
+            RmsRotDeg = rmsRot;
+
+            if (!HasValidSolution || forceSnap)
+            {
+                WorldTransform = candW;
+                MountTransform = candM;
+                HasValidSolution = true;
+                driftStreak = 0;
+                StatusText = "已锁定校准 · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
+                return true;
+            }
+
+            // Adaptive dual-rate smoothing (ultra-smooth when stable, fast adaptation on genuine drift)
+            double deltaPos = (candW.T - WorldTransform.T).Norm();
+            double deltaRot = Quat.AngleDeg(candW.R, WorldTransform.R);
+            double alpha;
+            if (deltaPos < 0.002 && deltaRot < 0.2)
+            {
+                driftStreak = 0;
+                alpha = 0.04; // deadband micro-smoothing
+            }
+            else if (deltaPos > 0.015 || deltaRot > 1.0)
+            {
+                driftStreak++;
+                alpha = driftStreak >= 3 ? 0.25 : 0.08;
+            }
+            else
+            {
+                driftStreak = 0;
+                alpha = 0.10;
+            }
+
+            WorldTransform = SE3.Blend(WorldTransform, candW, alpha);
+            MountTransform = SE3.Blend(MountTransform, candM, alpha);
+            StatusText = "持续校准中 · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
+            return true;
+        }
+
+        // Closed-form Hand-Eye initialization:
+        // 1) Relative rotation axes: log(dR_ref) = R_m * log(dR_target) -> Horn's 4x4 closed-form R_m
+        // 2) R_w = Markley mean of R_ref * R_m * R_target^T
+        // 3) Exact 6x6 least-squares for (t_w, t_m): t_w - R_ref * t_m = t_ref - R_w * t_target
+        bool SolveClosedFormInitial(out SE3 world, out SE3 mount)
+        {
+            world = SE3.Identity;
+            mount = SE3.Identity;
+            int n = reservoir.Count;
+            var srcAxes = new List<Vec3>();
+            var dstAxes = new List<Vec3>();
+            var wts = new List<double>();
+
+            for (int i = 0; i < n; i++)
+            {
+                for (int j = i + 1; j < n; j++)
+                {
+                    Quat dRef = reservoir[i].RefPose.R.Conjugate() * reservoir[j].RefPose.R;
+                    Quat dTgt = reservoir[i].TargetPose.R.Conjugate() * reservoir[j].TargetPose.R;
+                    Vec3 aRef = dRef.Log();
+                    Vec3 aTgt = dTgt.Log();
+                    double angRef = aRef.Norm();
+                    double angTgt = aTgt.Norm();
+                    if (angRef < 0.14 || angTgt < 0.14) continue; // >= ~8 deg
+                    // Reject pairs whose rotation magnitudes disagree wildly (outlier guard)
+                    if (Math.Abs(angRef - angTgt) > 0.18) continue;
+                    srcAxes.Add(aTgt.Normalized());
+                    dstAxes.Add(aRef.Normalized());
+                    wts.Add(Math.Min(angRef, angTgt));
+                    if (srcAxes.Count >= 180) break;
+                }
+                if (srcAxes.Count >= 180) break;
+            }
+            if (srcAxes.Count < 4) return false;
+
+            Quat Rm = LinearMath.SolveHornRotation(srcAxes, dstAxes, wts);
+
+            var rwList = new List<Quat>(n);
+            for (int i = 0; i < n; i++)
+                rwList.Add(reservoir[i].RefPose.R * Rm * reservoir[i].TargetPose.R.Conjugate());
+            Quat Rw = LinearMath.MeanQuat(rwList, null);
+
+            // Exact 6x6 normal equations for [tw(0..2), tm(3..5)]: tw - R_ref * tm = t_ref - Rw * t_tgt
+            double[,] AtA = new double[6, 6];
+            double[] Atb = new double[6];
+            for (int i = 0; i < n; i++)
+            {
+                Vec3 rhs = reservoir[i].RefPose.T - Rw.Rotate(reservoir[i].TargetPose.T);
+                Vec3 c0 = reservoir[i].RefPose.R.Rotate(new Vec3(1, 0, 0));
+                Vec3 c1 = reservoir[i].RefPose.R.Rotate(new Vec3(0, 1, 0));
+                Vec3 c2 = reservoir[i].RefPose.R.Rotate(new Vec3(0, 0, 1));
+                double[,] row = new double[3, 6]
+                {
+                    { 1, 0, 0, -c0.X, -c1.X, -c2.X },
+                    { 0, 1, 0, -c0.Y, -c1.Y, -c2.Y },
+                    { 0, 0, 1, -c0.Z, -c1.Z, -c2.Z }
+                };
+                double[] rvec = { rhs.X, rhs.Y, rhs.Z };
+                for (int k = 0; k < 3; k++)
+                    for (int a = 0; a < 6; a++)
+                    {
+                        Atb[a] += row[k, a] * rvec[k];
+                        for (int b = 0; b < 6; b++) AtA[a, b] += row[k, a] * row[k, b];
+                    }
+            }
+            for (int d = 0; d < 6; d++) AtA[d, d] += 1e-6;
+            double[] sol;
+            if (!LinearMath.SolveLinear(AtA, Atb, out sol)) return false;
+
+            world = new SE3(Rw, new Vec3(sol[0], sol[1], sol[2]));
+            mount = new SE3(Rm, new Vec3(sol[3], sol[4], sol[5]));
+            return true;
+        }
+
+        // 12-DOF Levenberg-Marquardt with Huber IRLS on SE(3) x SE(3)
+        // Residual per sample (6D):
+        //   r_pos = (R_w * t_tgt + t_w) - (R_ref * t_m + t_ref)
+        //   r_rot = RotWeight * Log( (R_ref * R_m)^T * (R_w * R_tgt) )
+        bool RefineLevenbergMarquardt(SE3 w0, SE3 m0, out SE3 outW, out SE3 outM, out double rmsPos, out double rmsRotDeg)
+        {
+            SE3 curW = w0, curM = m0;
+            double lambda = 1e-3;
+            int n = reservoir.Count;
+            const double eps = 1e-6;
+
+            for (int iter = 0; iter < 15; iter++)
+            {
+                double[,] H = new double[12, 12];
+                double[] g = new double[12];
+                double cost = EvalTotalCost(curW, curM);
+
+                for (int i = 0; i < n; i++)
+                {
+                    double[] r0 = EvalResidual(curW, curM, reservoir[i]);
+                    double posErr = Math.Sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+                    double rotErr = Math.Sqrt(r0[3] * r0[3] + r0[4] * r0[4] + r0[5] * r0[5]) / RotWeight;
+                    // Cauchy robust IRLS weights: exact gradient of 0.5 * delta^2 * log(1 + (e/delta)^2)
+                    double rpRatio = posErr / HuberPosM;
+                    double rrRatio = rotErr / HuberRotRad;
+                    double wp = 1.0 / (1.0 + rpRatio * rpRatio);
+                    double wr = 1.0 / (1.0 + rrRatio * rrRatio);
+                    double[] w6 = { wp, wp, wp, wr, wr, wr };
+
+                    // Numerical Jacobian on tangent space (12 perturbations, < 0.05 ms)
+                    double[,] J = new double[6, 12];
+                    for (int p = 0; p < 12; p++)
+                    {
+                        SE3 pw, pm;
+                        Perturb(curW, curM, p, eps, out pw, out pm);
+                        double[] rp = EvalResidual(pw, pm, reservoir[i]);
+                        for (int k = 0; k < 6; k++) J[k, p] = (rp[k] - r0[k]) / eps;
+                    }
+
+                    for (int a = 0; a < 12; a++)
+                    {
+                        double ga = 0;
+                        for (int k = 0; k < 6; k++) ga += w6[k] * J[k, a] * r0[k];
+                        g[a] -= ga;
+                        for (int b = a; b < 12; b++)
+                        {
+                            double hab = 0;
+                            for (int k = 0; k < 6; k++) hab += w6[k] * J[k, a] * J[k, b];
+                            H[a, b] += hab;
+                        }
+                    }
+                }
+                for (int a = 0; a < 12; a++)
+                {
+                    for (int b = 0; b < a; b++) H[a, b] = H[b, a];
+                    H[a, a] += lambda * (H[a, a] + 1e-4);
+                }
+
+                double[] dx;
+                if (!LinearMath.SolveLinear(H, g, out dx))
+                {
+                    lambda *= 10.0;
+                    continue;
+                }
+
+                SE3 nextW, nextM;
+                ApplyStep(curW, curM, dx, out nextW, out nextM);
+                double nextCost = EvalTotalCost(nextW, nextM);
+                if (nextCost < cost)
+                {
+                    curW = nextW; curM = nextM;
+                    lambda = Math.Max(1e-6, lambda * 0.35);
+                    double stepNorm = 0;
+                    for (int k = 0; k < 12; k++) stepNorm += dx[k] * dx[k];
+                    if (stepNorm < 1e-11) break;
+                }
+                else
+                {
+                    lambda = Math.Min(1e4, lambda * 5.0);
+                }
+            }
+
+            // Compute robust inlier RMS (rejecting outliers > 4 * Huber threshold, requiring >= 60% inliers)
+            double sumP2 = 0, sumR2 = 0;
+            int inliers = 0;
+            for (int i = 0; i < n; i++)
+            {
+                double[] r = EvalResidual(curW, curM, reservoir[i]);
+                double p2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+                double rRad = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / RotWeight;
+                if (Math.Sqrt(p2) <= HuberPosM * 4.0 && rRad <= HuberRotRad * 4.0)
+                {
+                    sumP2 += p2;
+                    sumR2 += rRad * rRad;
+                    inliers++;
+                }
+            }
+            outW = curW; outM = curM;
+            if (inliers < Math.Max(6, (int)(n * 0.6)))
+            {
+                rmsPos = 999; rmsRotDeg = 999;
+                return false;
+            }
+            rmsPos = Math.Sqrt(sumP2 / inliers);
+            rmsRotDeg = Math.Sqrt(sumR2 / inliers) * (180.0 / Math.PI);
+            return true;
+        }
+
+        double EvalTotalCost(SE3 w, SE3 m)
+        {
+            double c = 0;
+            for (int i = 0; i < reservoir.Count; i++)
+            {
+                double[] r = EvalResidual(w, m, reservoir[i]);
+                double posErr = Math.Sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+                double rotErr = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / RotWeight;
+                double rp = posErr / HuberPosM;
+                double rr = rotErr / HuberRotRad;
+                c += 0.5 * HuberPosM * HuberPosM * Math.Log(1.0 + rp * rp);
+                c += 0.5 * (HuberRotRad * RotWeight) * (HuberRotRad * RotWeight) * Math.Log(1.0 + rr * rr);
+            }
+            return c;
+        }
+
+        static double[] EvalResidual(SE3 w, SE3 m, CalSample s)
+        {
+            Vec3 lhsP = w.R.Rotate(s.TargetPose.T) + w.T;
+            Vec3 rhsP = s.RefPose.R.Rotate(m.T) + s.RefPose.T;
+            Vec3 dp = lhsP - rhsP;
+
+            Quat lhsR = w.R * s.TargetPose.R;
+            Quat rhsR = s.RefPose.R * m.R;
+            Vec3 dr = (rhsR.Conjugate() * lhsR).Log() * RotWeight;
+            return new[] { dp.X, dp.Y, dp.Z, dr.X, dr.Y, dr.Z };
+        }
+
+        static void Perturb(SE3 w, SE3 m, int idx, double eps, out SE3 pw, out SE3 pm)
+        {
+            double[] d = new double[12];
+            d[idx] = eps;
+            ApplyStep(w, m, d, out pw, out pm);
+        }
+
+        static void ApplyStep(SE3 w, SE3 m, double[] dx, out SE3 pw, out SE3 pm)
+        {
+            Quat rw = Quat.Exp(new Vec3(dx[0], dx[1], dx[2])) * w.R;
+            Vec3 tw = w.T + new Vec3(dx[3], dx[4], dx[5]);
+            Quat rm = Quat.Exp(new Vec3(dx[6], dx[7], dx[8])) * m.R;
+            Vec3 tm = m.T + new Vec3(dx[9], dx[10], dx[11]);
+            pw = new SE3(rw, tw);
+            pm = new SE3(rm, tm);
+        }
+    }
+
+    // Binary-exact Named Pipe client for OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)
+    public class SpaceCalIpcClient : IDisposable
+    {
+        const string PipeName = "OpenVRSpaceCalibratorDriver";
+        NamedPipeClientStream pipe;
+        public bool Connected { get { return pipe != null && pipe.IsConnected; } }
+        public uint DriverVersion { get; private set; }
+        public string LastError { get; private set; }
+
+        public bool EnsureConnected()
+        {
+            if (Connected) return true;
+            Disconnect();
+            try
+            {
+                pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
+                pipe.Connect(200);
+                // Handshake: Request { type = 1 (RequestHandshake) } (80 bytes)
+                byte[] req = new byte[80];
+                BitConverter.GetBytes((int)1).CopyTo(req, 0);
+                pipe.Write(req, 0, req.Length);
+                pipe.Flush();
+                byte[] resp = new byte[8];
+                int n = ReadExact(resp, 8);
+                if (n == 8 && BitConverter.ToInt32(resp, 0) == 1)
+                {
+                    DriverVersion = BitConverter.ToUInt32(resp, 4);
+                    LastError = "";
+                    return true;
+                }
+                LastError = "SpaceCalibrator 驱动握手响应异常";
+                Disconnect();
+                return false;
+            }
+            catch (Exception ex)
+            {
+                LastError = ex.Message;
+                Disconnect();
+                return false;
+            }
+        }
+
+        public bool SetDeviceTransform(uint openVrId, bool enabled, SE3 transform, double scale = 1.0)
+        {
+            if (!EnsureConnected()) return false;
+            try
+            {
+                // Exact x64 C++ layout of protocol::Request (80 bytes)
+                byte[] req = new byte[80];
+                BitConverter.GetBytes((int)2).CopyTo(req, 0);          // RequestSetDeviceTransform
+                BitConverter.GetBytes(openVrId).CopyTo(req, 8);        // openVRID
+                req[12] = (byte)(enabled ? 1 : 0);                     // enabled
+                req[13] = 1;                                           // updateTranslation
+                req[14] = 1;                                           // updateRotation
+                req[15] = 1;                                           // updateScale
+                BitConverter.GetBytes(transform.T.X).CopyTo(req, 16);
+                BitConverter.GetBytes(transform.T.Y).CopyTo(req, 24);
+                BitConverter.GetBytes(transform.T.Z).CopyTo(req, 32);
+                BitConverter.GetBytes(transform.R.W).CopyTo(req, 40);  // HmdQuaternion_t: w, x, y, z
+                BitConverter.GetBytes(transform.R.X).CopyTo(req, 48);
+                BitConverter.GetBytes(transform.R.Y).CopyTo(req, 56);
+                BitConverter.GetBytes(transform.R.Z).CopyTo(req, 64);
+                BitConverter.GetBytes(scale).CopyTo(req, 72);
+
+                pipe.Write(req, 0, req.Length);
+                pipe.Flush();
+                byte[] resp = new byte[8];
+                int n = ReadExact(resp, 8);
+                return n == 8 && BitConverter.ToInt32(resp, 0) == 2;   // ResponseSuccess
+            }
+            catch (Exception ex)
+            {
+                LastError = ex.Message;
+                Disconnect();
+                return false;
+            }
+        }
+
+        int ReadExact(byte[] buf, int count)
+        {
+            int off = 0;
+            while (off < count)
+            {
+                int r = pipe.Read(buf, off, count - off);
+                if (r <= 0) break;
+                off += r;
+            }
+            return off;
+        }
+
+        public void Disconnect()
+        {
+            try { if (pipe != null) pipe.Dispose(); } catch { }
+            pipe = null;
+        }
+
+        public void Dispose() { Disconnect(); }
+    }
+
+    public static class SpaceCalProfileStore
+    {
+        static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        public static string ProfilePath
+        {
+            get
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UTK Hub");
+                Directory.CreateDirectory(dir);
+                return Path.Combine(dir, "space_cal_profile.json");
+            }
+        }
+
+        public static void Save(string refSerial, SE3 world, SE3 mount)
+        {
+            var obj = new Dictionary<string, object>
+            {
+                { "refSerial", refSerial ?? "" },
+                { "worldR", new[] { world.R.W, world.R.X, world.R.Y, world.R.Z } },
+                { "worldT", new[] { world.T.X, world.T.Y, world.T.Z } },
+                { "mountR", new[] { mount.R.W, mount.R.X, mount.R.Y, mount.R.Z } },
+                { "mountT", new[] { mount.T.X, mount.T.Y, mount.T.Z } },
+                { "savedAt", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") }
+            };
+            File.WriteAllText(ProfilePath, Json.Serialize(obj), Encoding.UTF8);
+        }
+
+        public static bool TryLoad(out string refSerial, out SE3 world, out SE3 mount)
+        {
+            refSerial = ""; world = SE3.Identity; mount = SE3.Identity;
+            if (!File.Exists(ProfilePath)) return false;
+            try
+            {
+                var d = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(ProfilePath, Encoding.UTF8));
+                if (d == null) return false;
+                refSerial = d.ContainsKey("refSerial") && d["refSerial"] != null ? d["refSerial"].ToString() : "";
+                double[] wr = ToDoubles(d["worldR"]), wt = ToDoubles(d["worldT"]);
+                double[] mr = ToDoubles(d["mountR"]), mt = ToDoubles(d["mountT"]);
+                if (wr.Length != 4 || wt.Length != 3 || mr.Length != 4 || mt.Length != 3) return false;
+                world = new SE3(new Quat(wr[0], wr[1], wr[2], wr[3]), new Vec3(wt[0], wt[1], wt[2]));
+                mount = new SE3(new Quat(mr[0], mr[1], mr[2], mr[3]), new Vec3(mt[0], mt[1], mt[2]));
+                return true;
+            }
+            catch { return false; }
+        }
+
+        static double[] ToDoubles(object obj)
+        {
+            var list = obj as System.Collections.ArrayList;
+            if (list == null) return new double[0];
+            var res = new double[list.Count];
+            for (int i = 0; i < list.Count; i++) res[i] = Convert.ToDouble(list[i]);
+            return res;
+        }
+    }
+}

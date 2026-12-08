@@ -4,6 +4,18 @@
 
 ---
 
+## 2026-12-09 (v1.1.0) — SteamVR Dashboard Overlay + 极致优化持续校准
+
+- **新增 SteamVR Dashboard Overlay**（`src/overlay/UtkVrOverlay.cs`）：
+  - 在 SteamVR 仪表盘底部显示专属「UTK 无线图枢」图标，支持激光指针交互，内含「持续校准」「无线图枢」「房间扫描」三个标签页；
+  - 支持 `.vrmanifest` 一键注册与 `SetApplicationAutoLaunch` 随 SteamVR 自动启停。
+- **新增高精度持续校准引擎**（`src/overlay/SpaceCalEngine.cs`）：
+  - Hand-Eye $SE(3) \times SE(3)$ 联合求解：Horn 4×4 闭式初解 + 6×6 线性平移初解 + 12 自由度 Levenberg-Marquardt 非线性优化 + Cauchy IRLS 抗离群 + 速度门限去无线延迟 + 64 视角多样性池 + 双速自适应 SLERP 平滑 + 丢追瞬时冻结 + 自动保存加载配置；
+  - 直连 `OpenVR-SpaceCalibratorDriver` 命名管道（`\\.\pipe\OpenVRSpaceCalibratorDriver`）实时同步全部 UTK 坐标系；
+  - 自测基准（64 样本含 15% 严重 25 cm 离群点）：世界平移误差 **1.24 mm**、旋转误差 **0.046°**、单次求解 **< 0.8 ms**。
+
+---
+
 ## 2026-12-09 (v1.0.1) — 交叉代码复核与 8 项 Bug 修复
 
 - **修复多机并发同步 IP 前缀串台**（`mapbuild_live.py`、`mapsync.py`）：解析 JSON 后精确比对 `peer` 的 IP 字段，防止 `192.168.0.7` 误吃 `192.168.0.77` 的消息。

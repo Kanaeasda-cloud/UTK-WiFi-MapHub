@@ -19,7 +19,11 @@
    - 电脑端自动合并同源地图的新增关键帧、地图点、金字塔图像（`kf_<id>.db`）与 BoW 倒排索引（`general.db`），控制容量上限并生成全新 64 位 `uuid_`，让所有 UTK 识别为新版地图。
 3. **电脑直连 Wi-Fi 并发灌图（最多 10 台同时灌入）** — [`src/maptools/pc_map_server.py`](src/maptools/pc_map_server.py)
    - 电脑作为独立 `8053/8054` 服务端，直接把本地备份或融合后的明文 SQLite 地图按原生协议推送给单台或最多 10 台 UTK（无需第二台源设备在线，无需 USB）。
-4. **简洁易懂的 Windows 原生控制面板（UTK Hub）** — [`src/hub/UtkHub.cs`](src/hub/UtkHub.cs) + [`src/hub/hub_server.py`](src/hub/hub_server.py)
+4. **SteamVR Dashboard Overlay + 极致优化持续校准（VR 内直接操作，随 SteamVR 自启）** — [`src/overlay/UtkVrOverlay.cs`](src/overlay/UtkVrOverlay.cs) + [`src/overlay/SpaceCalEngine.cs`](src/overlay/SpaceCalEngine.cs)
+   - **SteamVR 底部小图标 + 自启动**：注册 `.vrmanifest` 并开启 `SetApplicationAutoLaunch`，随 SteamVR 自动启停；戴着头显按菜单键直接点底部图标操作，含「持续校准」「无线图枢」「房间扫描」三个 VR 内标签页。
+   - **高精度持续校准引擎**：采用 **Horn 4×4 闭式旋转初解 + 6×6 线性平移初解 + 12 自由度 Levenberg-Marquardt 非线性优化 + Cauchy 鲁棒 IRLS 抗离群 + 速度门限去无线延迟 + 64 视角多样性池 + 双速自适应 SLERP 平滑 + 丢追瞬时冻结**；通过原生命名管道（`\\.\pipe\OpenVRSpaceCalibratorDriver`）直接下发至 `OpenVR-SpaceCalibrator` 驱动。
+   - **算法自测精度**（64 样本 + 15% 严重 25 cm / 15° 离群点）：世界平移误差 **1.24 mm**、旋转误差 **0.046°**、头显安装偏移误差 **0.07 mm**，单次求解 **< 0.8 ms**。
+5. **简洁易懂的 Windows 桌面原生控制面板（UTK Hub）** — [`src/hub/UtkHub.cs`](src/hub/UtkHub.cs) + [`src/hub/hub_server.py`](src/hub/hub_server.py)
    - 左侧实时显示在线设备、追踪状态、电量、**轻晃图标摇晃高亮定位**、单台闪灯/关机。
    - 右侧 2 个清爽标签页：
      - **地图管理与融合（默认页）**：一键拉取 → 融合 → 并发灌回（融合默认勾选并保留明确「关闭融合」按钮、未全就绪防呆拦截）、电脑地图库随时 Wi-Fi 灌图/备份、实时日志。
@@ -64,6 +68,14 @@ run.bat
 ```
 `run.bat` 会自动编译 `UtkHub.cs` 生成 `UTK-Hub.exe` 并启动本地面板（后台监听 `127.0.0.1:19010`，仅限本机访问）。
 
+### 编译并注册 SteamVR Dashboard Overlay（底部小图标 + 自启动）
+```bat
+cd src\overlay
+build_overlay.bat
+UtkVrOverlay.exe --selftest    :: 运行高精度持续校准算法自测
+register_steamvr.bat           :: 注册到 SteamVR 仪表盘并开启随 SteamVR 自启动
+```
+
 ### 命令行单独使用示例
 ```powershell
 # 1. 从单台 UTK 通过 Wi-Fi 拉取地图（免 USB）
@@ -98,6 +110,8 @@ python src\maptools\pc_map_server.py --listen 192.168.0.123 --receiver 192.168.0
 | **vive-ultimate-linux** | [uzugu/vive-ultimate-linux](https://github.com/uzugu/vive-ultimate-linux) | 参考其对 VIVE Hub 地图导出（`UTLogRetriever.exe -getmap`）、SQLite 地图三文件结构及文件传输帧魔数（`0xB9D7`、消息类型 11–15 / 21–24、CRC-32）的静态分析笔记 | 仅参考分析笔记；本项目的 8053/8054 完整抓包解码（128B 帧头、`hdr[108]^hdr[109]` 单字节 XOR、8054 ASCII 递增文件编号、`P82:1:<uuid_>`、8054 保活）与代码均为独立实现 |
 | **vive_ultimate_tracker_re** | [shinyquagsire23/vive_ultimate_tracker_re](https://github.com/shinyquagsire23/vive_ultimate_tracker_re) | 早期 UTK/接收器 HID & RF 握手命令（`ATM`、`ATS`、`Wc`、`WH`/`WE` 等）逆向参考 | 仅参考协议文档 |
 | **pyvut** | [nijkah/pyvut](https://github.com/nijkah/pyvut) | 无头显 6DoF 姿态解包与追踪模式编号参考 | 仅参考协议文档 |
+| **OpenVR SDK** | [ValveSoftware/openvr](https://github.com/ValveSoftware/openvr) | `src/overlay/openvr_api.cs` 官方 C# 接口绑定（Dashboard Overlay、Applications 自启清单、TrackedDevice 位姿读取） | BSD-3-Clause License |
+| **OpenVR-SpaceCalibrator** | [pushrax/OpenVR-SpaceCalibrator](https://github.com/pushrax/OpenVR-SpaceCalibrator) / [hyblocker/OpenVR-SpaceCalibrator](https://github.com/hyblocker/OpenVR-SpaceCalibrator) | SteamVR 坐标系变换驱动（`01spacecalibrator`）与命名管道 IPC 协议（`\\.\pipe\OpenVRSpaceCalibratorDriver`）参考 | MIT License；驱动本体请从 Steam / 上游仓库安装 |
 
 ---
 

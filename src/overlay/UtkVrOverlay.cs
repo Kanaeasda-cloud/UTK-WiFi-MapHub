@@ -1,0 +1,893 @@
+// UTK Wi-Fi MapHub — Native SteamVR Dashboard Overlay + Max-Optimized Continuous Space Calibration.
+// Features:
+//   - SteamVR Dashboard bottom-bar icon + 1280x800 laser-pointer interactive VR UI
+//   - SteamVR Auto-Launch (.vrmanifest + IVRApplications.SetApplicationAutoLaunch)
+//   - Tab 1: Max-Optimized Continuous Space Calibration (Hand-Eye SE(3) LM + Huber IRLS -> 01spacecalibrator IPC)
+//   - Tab 2: Wi-Fi MapHub (One-click Pull -> Fusion -> Parallel Push, default-on fusion with Off toggle, PC Map Library)
+//   - Tab 3: In-VR 8-Sector Room Calibration Guide
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using Valve.VR;
+
+namespace UtkVrOverlay
+{
+    static class HubApi
+    {
+        public const string Base = "http://127.0.0.1:19010";
+        static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+
+        public static Dictionary<string, object> Get(string path, int timeoutMs = 1500)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(Base + path);
+            req.Timeout = timeoutMs;
+            req.Proxy = null;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return Json.Deserialize<Dictionary<string, object>>(sr.ReadToEnd());
+        }
+
+        public static Dictionary<string, object> Post(string path, Dictionary<string, object> body, int timeoutMs = 4000)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(Base + path);
+            req.Method = "POST";
+            req.Timeout = timeoutMs;
+            req.Proxy = null;
+            req.ContentType = "application/json";
+            byte[] data = Encoding.UTF8.GetBytes(Json.Serialize(body ?? new Dictionary<string, object>()));
+            req.ContentLength = data.Length;
+            using (var s = req.GetRequestStream()) s.Write(data, 0, data.Length);
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                return Json.Deserialize<Dictionary<string, object>>(sr.ReadToEnd());
+        }
+
+        public static string Str(Dictionary<string, object> d, string k)
+        {
+            object v; return d != null && d.TryGetValue(k, out v) && v != null ? v.ToString() : "";
+        }
+        public static bool Bool(Dictionary<string, object> d, string k)
+        {
+            object v; return d != null && d.TryGetValue(k, out v) && v is bool && (bool)v;
+        }
+        public static int Int(Dictionary<string, object> d, string k, int def = 0)
+        {
+            object v; if (d == null || !d.TryGetValue(k, out v) || v == null) return def;
+            try { return Convert.ToInt32(v); } catch { return def; }
+        }
+    }
+
+    class UiBtn
+    {
+        public Rectangle Rect;
+        public string Id, Label;
+        public Color Fill, Border, TextColor;
+        public bool Enabled = true;
+    }
+
+    class OverlayApp
+    {
+        const string AppKey = "utk.wifi.maphub.overlay";
+        const string OverlayKey = "utk.wifi.maphub.dashboard";
+        const int W = 1280, H = 800;
+
+        static readonly Color Bg = Color.FromArgb(13, 19, 28);
+        static readonly Color Panel = Color.FromArgb(22, 31, 45);
+        static readonly Color Surface = Color.FromArgb(32, 44, 62);
+        static readonly Color Inset = Color.FromArgb(16, 23, 35);
+        static readonly Color Line = Color.FromArgb(55, 72, 96);
+        static readonly Color Text = Color.FromArgb(238, 244, 252);
+        static readonly Color Dim = Color.FromArgb(162, 178, 200);
+        static readonly Color Ok = Color.FromArgb(95, 224, 160);
+        static readonly Color Warn = Color.FromArgb(250, 194, 106);
+        static readonly Color Bad = Color.FromArgb(252, 134, 140);
+        static readonly Color Accent = Color.FromArgb(98, 184, 255);
+        static readonly Color AccentInk = Color.FromArgb(12, 32, 54);
+
+        static readonly Font FTitle = new Font("Microsoft YaHei UI", 24f, FontStyle.Bold);
+        static readonly Font FSec = new Font("Microsoft YaHei UI", 17f, FontStyle.Bold);
+        static readonly Font FNorm = new Font("Microsoft YaHei UI", 14f);
+        static readonly Font FBold = new Font("Microsoft YaHei UI", 14f, FontStyle.Bold);
+        static readonly Font FSmall = new Font("Microsoft YaHei UI", 11.5f);
+        static readonly Font FBigNum = new Font("Consolas", 22f, FontStyle.Bold);
+
+        readonly ContinuousCalEngine cal = new ContinuousCalEngine();
+        readonly SpaceCalIpcClient ipc = new SpaceCalIpcClient();
+        readonly List<UiBtn> buttons = new List<UiBtn>();
+        readonly Stopwatch clock = Stopwatch.StartNew();
+
+        ulong overlayHandle, thumbHandle;
+        bool running = true;
+        int activeTab = 0; // 0=持续校准, 1=无线图枢, 2=房间扫描
+        bool continuousEnabled = true;
+        bool fusionEnabled = true; // 默认勾选
+        bool autoLaunchEnabled = true;
+        bool forceSolveNext;
+        PointF hoverPt = new PointF(-1, -1);
+
+        // OpenVR device discovery
+        readonly List<uint> utkIds = new List<uint>();
+        readonly Dictionary<uint, string> utkSerials = new Dictionary<uint, string>();
+        uint refUtkId = OpenVR.k_unTrackedDeviceIndexInvalid;
+        string preferredRefSerial = "";
+        SE3 appliedWorldTransform = SE3.Identity;
+        bool hasAppliedTransform;
+        double lastApplyTime;
+        double lastSaveTime;
+        int appliedTrackerCount;
+
+        // Hub API polled state
+        Dictionary<string, object> hubDev;
+        Dictionary<string, object> hubMb;
+        readonly List<Dictionary<string, object>> pcMaps = new List<Dictionary<string, object>>();
+        int selectedMapIdx;
+        string toastMsg = "";
+        double toastUntil;
+
+        // Offscreen RGBA buffer for IVROverlay.SetOverlayRaw
+        readonly Bitmap canvas = new Bitmap(W, H, PixelFormat.Format32bppArgb);
+        readonly byte[] rgbaBuf = new byte[W * H * 4];
+        bool dirty = true;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetDllDirectory(string lpPathName);
+
+        static void PrepareOpenVrDllPath()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string[] candidates =
+            {
+                baseDir,
+                Path.Combine(baseDir, "..", "..", "05-Bridge-Driver", "external", "openvr", "bin", "win64"),
+                @"C:\Program Files (x86)\Steam\steamapps\common\01spacecalibrator",
+                @"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64",
+            };
+            foreach (string dir in candidates)
+            {
+                try
+                {
+                    string full = Path.GetFullPath(dir);
+                    if (File.Exists(Path.Combine(full, "openvr_api.dll")))
+                    {
+                        SetDllDirectory(full);
+                        return;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        static string EnsureIconFile()
+        {
+            string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "utk_maphub_icon.png");
+            using (var bmp = new Bitmap(256, 256, PixelFormat.Format32bppArgb))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                using (var bg = new LinearGradientBrush(new Rectangle(8, 8, 240, 240), Color.FromArgb(24, 54, 92), Color.FromArgb(14, 24, 38), 45f))
+                using (var p = RoundedPath(new Rectangle(8, 8, 240, 240), 46))
+                {
+                    g.FillPath(bg, p);
+                    using (var pen = new Pen(Accent, 6f)) g.DrawPath(pen, p);
+                }
+                // Stylized UTK pentagon + dual lenses + Wi-Fi arcs
+                PointF[] poly =
+                {
+                    new PointF(128, 46), new PointF(204, 114), new PointF(182, 198),
+                    new PointF(74, 198), new PointF(52, 114)
+                };
+                using (var pen = new Pen(Accent, 10f)) { pen.LineJoin = LineJoin.Round; g.DrawPolygon(pen, poly); }
+                using (var b = new SolidBrush(Ok))
+                {
+                    g.FillEllipse(b, 86, 114, 26, 26);
+                    g.FillEllipse(b, 144, 114, 26, 26);
+                }
+                using (var pen = new Pen(Text, 7f))
+                {
+                    g.DrawArc(pen, 96, 152, 64, 32, 200, 140);
+                }
+                bmp.Save(path, ImageFormat.Png);
+            }
+            return path;
+        }
+
+        static string WriteManifestFile()
+        {
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            string manifestPath = Path.Combine(dir, "utk_maphub.vrmanifest");
+            string exeName = Path.GetFileName(Process.GetCurrentProcess().MainModule.FileName);
+            string json =
+                "{\n" +
+                "  \"source\": \"builtin\",\n" +
+                "  \"applications\": [{\n" +
+                "    \"app_key\": \"" + AppKey + "\",\n" +
+                "    \"launch_type\": \"binary\",\n" +
+                "    \"binary_path_windows\": \"" + exeName + "\",\n" +
+                "    \"is_dashboard_overlay\": true,\n" +
+                "    \"strings\": {\n" +
+                "      \"en_us\": {\n" +
+                "        \"name\": \"UTK Wi-Fi MapHub\",\n" +
+                "        \"description\": \"UTK Wi-Fi MapHub & Continuous Space Calibration\"\n" +
+                "      },\n" +
+                "      \"zh_cn\": {\n" +
+                "        \"name\": \"UTK 无线图枢\",\n" +
+                "        \"description\": \"UTK 无线地图融合、并发灌图与高精度持续校准\"\n" +
+                "      }\n" +
+                "    }\n" +
+                "  }]\n" +
+                "}\n";
+            File.WriteAllText(manifestPath, json, Encoding.UTF8);
+            return manifestPath;
+        }
+
+        public static int RegisterManifest(bool enableAutoLaunch)
+        {
+            PrepareOpenVrDllPath();
+            EVRInitError err = EVRInitError.None;
+            OpenVR.Init(ref err, EVRApplicationType.VRApplication_Utility);
+            if (err != EVRInitError.None)
+            {
+                Console.WriteLine("OpenVR Init failed (is SteamVR installed?): " + err);
+                return 2;
+            }
+            try
+            {
+                EnsureIconFile();
+                string manifest = WriteManifestFile();
+                var apps = OpenVR.Applications;
+                if (apps == null) { Console.WriteLine("IVRApplications unavailable."); return 3; }
+                var aerr = apps.AddApplicationManifest(manifest, false);
+                Console.WriteLine("AddApplicationManifest: " + aerr + " (" + manifest + ")");
+                var lerr = apps.SetApplicationAutoLaunch(AppKey, enableAutoLaunch);
+                Console.WriteLine("SetApplicationAutoLaunch(" + enableAutoLaunch + "): " + lerr);
+                return aerr == EVRApplicationError.None ? 0 : 1;
+            }
+            finally { OpenVR.Shutdown(); }
+        }
+
+        public static int RunSelfTest()
+        {
+            Console.WriteLine("=== UTK Continuous Space Calibration Algorithm Self-Test ===");
+            var rng = new Random(20261209);
+            SE3 trueWorld = new SE3(Quat.Exp(new Vec3(0.08, 1.25, -0.05)), new Vec3(0.42, -0.18, 0.77));
+            SE3 trueMount = new SE3(Quat.Exp(new Vec3(0.35, -0.62, 0.21)), new Vec3(0.02, 0.09, -0.06));
+            SE3 trueWorldInv = trueWorld.Inverse();
+
+            var engine = new ContinuousCalEngine();
+            var sw = Stopwatch.StartNew();
+            int outliers = 0;
+            for (int i = 0; i < 64; i++)
+            {
+                double t = i * 0.25;
+                Quat rRef = Quat.Exp(new Vec3(0.45 * Math.Sin(i * 0.41), 1.3 * Math.Sin(i * 0.27), 0.30 * Math.Cos(i * 0.53)));
+                Vec3 pRef = new Vec3(0.55 * Math.Cos(i * 0.31), 1.45 + 0.18 * Math.Sin(i * 0.47), 0.45 * Math.Sin(i * 0.23));
+                SE3 refPose = new SE3(rRef, pRef);
+                SE3 tgtPose = trueWorldInv * refPose * trueMount;
+
+                // Add realistic 1.5 mm / 0.15 deg Gaussian-like noise, plus 15% severe 25 cm / 15 deg outliers
+                bool isOutlier = (i % 7 == 3);
+                double posSigma = isOutlier ? 0.25 : 0.0015;
+                double rotSigma = isOutlier ? 0.25 : 0.0025;
+                if (isOutlier) outliers++;
+                Vec3 dp = new Vec3((rng.NextDouble() - 0.5) * 2 * posSigma, (rng.NextDouble() - 0.5) * 2 * posSigma, (rng.NextDouble() - 0.5) * 2 * posSigma);
+                Vec3 dr = new Vec3((rng.NextDouble() - 0.5) * 2 * rotSigma, (rng.NextDouble() - 0.5) * 2 * rotSigma, (rng.NextDouble() - 0.5) * 2 * rotSigma);
+                SE3 noisyTgt = new SE3(Quat.Exp(dr) * tgtPose.R, tgtPose.T + dp);
+                engine.Feed(refPose, noisyTgt, t, i == 63);
+            }
+            sw.Stop();
+            double errPosMm = (engine.WorldTransform.T - trueWorld.T).Norm() * 1000.0;
+            double errRotDeg = Quat.AngleDeg(engine.WorldTransform.R, trueWorld.R);
+            double errMountMm = (engine.MountTransform.T - trueMount.T).Norm() * 1000.0;
+            Console.WriteLine("Samples: " + engine.SampleCount + " (with " + outliers + " severe 25cm outliers)");
+            Console.WriteLine("World Pos Error : " + errPosMm.ToString("F2") + " mm");
+            Console.WriteLine("World Rot Error : " + errRotDeg.ToString("F3") + " deg");
+            Console.WriteLine("Mount Pos Error : " + errMountMm.ToString("F2") + " mm");
+            Console.WriteLine("Solver RMS      : " + engine.RmsPosMm.ToString("F2") + " mm / " + engine.RmsRotDeg.ToString("F3") + " deg");
+            Console.WriteLine("Total Wall Time : " + sw.ElapsedMilliseconds + " ms");
+            bool ok = engine.HasValidSolution && errPosMm < 5.0 && errRotDeg < 0.35;
+            Console.WriteLine("SELF_TEST: " + (ok ? "PASS" : "FAIL"));
+            return ok ? 0 : 1;
+        }
+
+        public int RunOverlay()
+        {
+            PrepareOpenVrDllPath();
+            EVRInitError err = EVRInitError.None;
+            OpenVR.Init(ref err, EVRApplicationType.VRApplication_Overlay);
+            if (err != EVRInitError.None)
+            {
+                Console.WriteLine("SteamVR 未运行或 OpenVR 初始化失败: " + err);
+                return 2;
+            }
+            try
+            {
+                string iconPath = EnsureIconFile();
+                string manifest = WriteManifestFile();
+                if (OpenVR.Applications != null)
+                {
+                    OpenVR.Applications.AddApplicationManifest(manifest, false);
+                    autoLaunchEnabled = OpenVR.Applications.GetApplicationAutoLaunch(AppKey);
+                }
+
+                var ov = OpenVR.Overlay;
+                if (ov == null) { Console.WriteLine("IVROverlay unavailable."); return 3; }
+
+                var oerr = ov.CreateDashboardOverlay(OverlayKey, "UTK 无线图枢", ref overlayHandle, ref thumbHandle);
+                if (oerr != EVROverlayError.None) { Console.WriteLine("CreateDashboardOverlay failed: " + oerr); return 4; }
+
+                ov.SetOverlayWidthInMeters(overlayHandle, 2.6f);
+                ov.SetOverlayInputMethod(overlayHandle, VROverlayInputMethod.Mouse);
+                var scale = new HmdVector2_t { v0 = W, v1 = H };
+                ov.SetOverlayMouseScale(overlayHandle, ref scale);
+                ov.SetOverlayFromFile(thumbHandle, iconPath);
+
+                // Load saved space calibration profile if present
+                SE3 savedW, savedM;
+                if (SpaceCalProfileStore.TryLoad(out preferredRefSerial, out savedW, out savedM))
+                {
+                    cal.LoadProfile(savedW, savedM);
+                    appliedWorldTransform = savedW;
+                    hasAppliedTransform = true;
+                }
+
+                // Start background hub poller thread
+                new Thread(HubPollLoop) { IsBackground = true }.Start();
+
+                var poses = new TrackedDevicePose_t[OpenVR.k_unMaxTrackedDeviceCount];
+                double lastRedraw = 0, lastScan = 0;
+
+                while (running)
+                {
+                    double now = clock.Elapsed.TotalSeconds;
+
+                    // 1. Poll OpenVR system events (Quit)
+                    var sysEv = new VREvent_t();
+                    uint evSize = (uint)Marshal.SizeOf(typeof(VREvent_t));
+                    while (OpenVR.System.PollNextEvent(ref sysEv, evSize))
+                    {
+                        if ((EVREventType)sysEv.eventType == EVREventType.VREvent_Quit)
+                        {
+                            OpenVR.System.AcknowledgeQuit_Exiting();
+                            running = false;
+                            break;
+                        }
+                    }
+                    if (!running) break;
+
+                    // 2. Discover UTK devices periodically
+                    if (now - lastScan > 1.5)
+                    {
+                        lastScan = now;
+                        DiscoverDevices();
+                        if (hasAppliedTransform) ApplyTransformToAllUtks(now);
+                    }
+
+                    // 3. Continuous Space Calibration step (~60 Hz)
+                    OpenVR.System.GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin.TrackingUniverseRawAndUncalibrated, 0f, poses);
+                    StepContinuousCalibration(poses, now);
+
+                    // 4. Poll Overlay mouse/laser events
+                    var ovEv = new VREvent_t();
+                    while (ov.PollNextOverlayEvent(overlayHandle, ref ovEv, evSize))
+                    {
+                        var et = (EVREventType)ovEv.eventType;
+                        if (et == EVREventType.VREvent_MouseMove)
+                        {
+                            hoverPt = new PointF(ovEv.data.mouse.x, H - ovEv.data.mouse.y);
+                            dirty = true;
+                        }
+                        else if (et == EVREventType.VREvent_MouseButtonDown)
+                        {
+                            HandleClick(ovEv.data.mouse.x, H - ovEv.data.mouse.y);
+                            dirty = true;
+                        }
+                    }
+
+                    // 5. Render dashboard UI when visible & dirty (or ~5 Hz refresh)
+                    if (ov.IsOverlayVisible(overlayHandle) && (dirty || now - lastRedraw > 0.2))
+                    {
+                        RenderUi(now);
+                        PushCanvasToOverlay(ov);
+                        lastRedraw = now;
+                        dirty = false;
+                    }
+
+                    Thread.Sleep(16);
+                }
+                return 0;
+            }
+            finally
+            {
+                ipc.Dispose();
+                OpenVR.Shutdown();
+            }
+        }
+
+        void DiscoverDevices()
+        {
+            utkIds.Clear();
+            utkSerials.Clear();
+            var sys = OpenVR.System;
+            for (uint i = 1; i < OpenVR.k_unMaxTrackedDeviceCount; i++)
+            {
+                if (!sys.IsTrackedDeviceConnected(i)) continue;
+                var cls = sys.GetTrackedDeviceClass(i);
+                if (cls != ETrackedDeviceClass.GenericTracker) continue;
+                string sn = GetProp(sys, i, ETrackedDeviceProperty.Prop_SerialNumber_String);
+                string model = GetProp(sys, i, ETrackedDeviceProperty.Prop_ModelNumber_String);
+                string mfg = GetProp(sys, i, ETrackedDeviceProperty.Prop_ManufacturerName_String);
+                bool isUtk = sn.StartsWith("FA", StringComparison.OrdinalIgnoreCase)
+                    || sn.IndexOf("UTK", StringComparison.OrdinalIgnoreCase) >= 0
+                    || model.IndexOf("Ultimate", StringComparison.OrdinalIgnoreCase) >= 0
+                    || model.IndexOf("UTK", StringComparison.OrdinalIgnoreCase) >= 0
+                    || mfg.IndexOf("HTC", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (isUtk || cls == ETrackedDeviceClass.GenericTracker)
+                {
+                    utkIds.Add(i);
+                    utkSerials[i] = sn.Length > 0 ? sn : ("Tracker #" + i);
+                }
+            }
+            if (refUtkId == OpenVR.k_unTrackedDeviceIndexInvalid || !utkIds.Contains(refUtkId))
+            {
+                uint match = OpenVR.k_unTrackedDeviceIndexInvalid;
+                if (preferredRefSerial.Length > 0)
+                    foreach (uint id in utkIds) if (utkSerials[id] == preferredRefSerial) { match = id; break; }
+                refUtkId = match != OpenVR.k_unTrackedDeviceIndexInvalid ? match : (utkIds.Count > 0 ? utkIds[0] : OpenVR.k_unTrackedDeviceIndexInvalid);
+            }
+        }
+
+        static string GetProp(CVRSystem sys, uint id, ETrackedDeviceProperty prop)
+        {
+            var sb = new StringBuilder(256);
+            var err = ETrackedPropertyError.TrackedProp_Success;
+            sys.GetStringTrackedDeviceProperty(id, prop, sb, (uint)sb.Capacity, ref err);
+            return err == ETrackedPropertyError.TrackedProp_Success ? sb.ToString() : "";
+        }
+
+        static SE3 FromOpenVrPose(HmdMatrix34_t m)
+        {
+            Quat q = Quat.FromMatrix34(m.m0, m.m1, m.m2, m.m4, m.m5, m.m6, m.m8, m.m9, m.m10);
+            return new SE3(q, new Vec3(m.m3, m.m7, m.m11));
+        }
+
+        void StepContinuousCalibration(TrackedDevicePose_t[] poses, double now)
+        {
+            if (!continuousEnabled || refUtkId == OpenVR.k_unTrackedDeviceIndexInvalid) return;
+            var hmd = poses[OpenVR.k_unTrackedDeviceIndex_Hmd];
+            var trk = poses[refUtkId];
+            if (!hmd.bDeviceIsConnected || !hmd.bPoseIsValid || !trk.bDeviceIsConnected || !trk.bPoseIsValid)
+            {
+                cal.NotifyTrackingInvalid(now);
+                return;
+            }
+            SE3 refPose = FromOpenVrPose(hmd.mDeviceToAbsoluteTracking);
+            SE3 trackedPose = FromOpenVrPose(trk.mDeviceToAbsoluteTracking);
+            // Undo our currently applied transform in closed form to recover raw UTK SLAM pose
+            SE3 rawTargetPose = hasAppliedTransform ? (appliedWorldTransform.Inverse() * trackedPose) : trackedPose;
+
+            bool force = forceSolveNext;
+            forceSolveNext = false;
+            if (cal.Feed(refPose, rawTargetPose, now, force))
+            {
+                appliedWorldTransform = cal.WorldTransform;
+                hasAppliedTransform = true;
+                ApplyTransformToAllUtks(now);
+                if (now - lastSaveTime > 10.0 || force)
+                {
+                    lastSaveTime = now;
+                    string sn = utkSerials.ContainsKey(refUtkId) ? utkSerials[refUtkId] : "";
+                    SpaceCalProfileStore.Save(sn, cal.WorldTransform, cal.MountTransform);
+                }
+                dirty = true;
+            }
+        }
+
+        void ApplyTransformToAllUtks(double now)
+        {
+            if (now - lastApplyTime < 0.05) return;
+            lastApplyTime = now;
+            int ok = 0;
+            foreach (uint id in utkIds)
+                if (ipc.SetDeviceTransform(id, hasAppliedTransform, appliedWorldTransform, 1.0)) ok++;
+            appliedTrackerCount = ok;
+        }
+
+        void HubPollLoop()
+        {
+            while (running)
+            {
+                try
+                {
+                    hubDev = HubApi.Get("/api/devices", 1200);
+                    hubMb = HubApi.Get("/api/mapbuild", 1200);
+                    var m = HubApi.Get("/api/pc-maps", 1500);
+                    if (m != null && HubApi.Bool(m, "ok"))
+                    {
+                        var arr = m["maps"] as ArrayList;
+                        lock (pcMaps)
+                        {
+                            pcMaps.Clear();
+                            if (arr != null)
+                                foreach (var o in arr)
+                                    if (o is Dictionary<string, object>) pcMaps.Add((Dictionary<string, object>)o);
+                            if (selectedMapIdx >= pcMaps.Count) selectedMapIdx = Math.Max(0, pcMaps.Count - 1);
+                        }
+                    }
+                    dirty = true;
+                }
+                catch { }
+                Thread.Sleep(600);
+            }
+        }
+
+        void Toast(string msg)
+        {
+            toastMsg = msg;
+            toastUntil = clock.Elapsed.TotalSeconds + 4.0;
+            dirty = true;
+        }
+
+        void HandleClick(float x, float y)
+        {
+            foreach (var b in buttons)
+            {
+                if (!b.Enabled || !b.Rect.Contains((int)x, (int)y)) continue;
+                switch (b.Id)
+                {
+                    case "tab0": activeTab = 0; break;
+                    case "tab1": activeTab = 1; break;
+                    case "tab2": activeTab = 2; break;
+                    case "cal_toggle":
+                        continuousEnabled = !continuousEnabled;
+                        Toast(continuousEnabled ? "已开启高精度持续校准" : "已暂停持续校准（保持当前偏移）");
+                        break;
+                    case "cal_snap":
+                        forceSolveNext = true;
+                        Toast("已请求立即重新锁定校准");
+                        break;
+                    case "cal_reset":
+                        cal.Reset(false);
+                        hasAppliedTransform = false;
+                        appliedWorldTransform = SE3.Identity;
+                        foreach (uint id in utkIds) ipc.SetDeviceTransform(id, false, SE3.Identity, 1.0);
+                        Toast("已重置校准并清除偏移");
+                        break;
+                    case "cal_ref_next":
+                        if (utkIds.Count > 0)
+                        {
+                            int idx = utkIds.IndexOf(refUtkId);
+                            refUtkId = utkIds[(idx + 1) % utkIds.Count];
+                            preferredRefSerial = utkSerials[refUtkId];
+                            cal.Reset(true);
+                            Toast("参考追踪器已切换为 " + preferredRefSerial);
+                        }
+                        break;
+                    case "autolaunch":
+                        if (OpenVR.Applications != null)
+                        {
+                            autoLaunchEnabled = !autoLaunchEnabled;
+                            OpenVR.Applications.SetApplicationAutoLaunch(AppKey, autoLaunchEnabled);
+                            Toast(autoLaunchEnabled ? "已开启随 SteamVR 自动启动" : "已关闭随 SteamVR 自动启动");
+                        }
+                        break;
+                    case "hub_fusion_toggle":
+                        fusionEnabled = !fusionEnabled;
+                        Toast(fusionEnabled ? "已开启多台地图融合" : "已关闭多台地图融合（直接分发单图）");
+                        break;
+                    case "hub_evolve":
+                        PostHubAsync("/api/pc-maps/evolve", new Dictionary<string, object> { { "fusion", fusionEnabled } }, "已启动一键更新地图");
+                        break;
+                    case "hub_pull":
+                        PostHubAsync("/api/pc-maps/pull", null, "已启动 Wi-Fi 并发拉图备份");
+                        break;
+                    case "hub_push":
+                        lock (pcMaps)
+                        {
+                            if (selectedMapIdx >= 0 && selectedMapIdx < pcMaps.Count)
+                            {
+                                string p = HubApi.Str(pcMaps[selectedMapIdx], "path");
+                                PostHubAsync("/api/pc-maps/push", new Dictionary<string, object> { { "mapDir", p }, { "target", "all" } }, "已开始 Wi-Fi 并发灌图");
+                            }
+                        }
+                        break;
+                    case "hub_cancel":
+                        PostHubAsync("/api/pc-maps/cancel", null, "已请求取消任务");
+                        break;
+                    case "map_prev":
+                        lock (pcMaps) { if (pcMaps.Count > 0) selectedMapIdx = (selectedMapIdx - 1 + pcMaps.Count) % pcMaps.Count; }
+                        break;
+                    case "map_next":
+                        lock (pcMaps) { if (pcMaps.Count > 0) selectedMapIdx = (selectedMapIdx + 1) % pcMaps.Count; }
+                        break;
+                    case "scan_cancel":
+                        PostHubAsync("/api/mapbuild/cancel", null, "已取消房间扫描");
+                        break;
+                }
+                break;
+            }
+        }
+
+        void PostHubAsync(string path, Dictionary<string, object> body, string okMsg)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    var r = HubApi.Post(path, body);
+                    if (r != null && r.ContainsKey("ok") && !HubApi.Bool(r, "ok")) Toast("失败：" + HubApi.Str(r, "error"));
+                    else Toast(okMsg);
+                }
+                catch (Exception ex) { Toast("连接 UTK Hub 后台失败：" + ex.Message); }
+            });
+        }
+
+        void AddBtn(Graphics g, string id, string label, Rectangle rc, Color fill, Color textColor, bool enabled = true)
+        {
+            bool hov = enabled && rc.Contains((int)hoverPt.X, (int)hoverPt.Y);
+            Color f = !enabled ? Inset : hov ? ControlPaintLight(fill) : fill;
+            Color b = fill == Accent ? Accent : Line;
+            FillCard(g, rc, f, b, 10);
+            DrawCentered(g, label, FBold, enabled ? textColor : Dim, rc);
+            buttons.Add(new UiBtn { Id = id, Label = label, Rect = rc, Fill = fill, Border = b, TextColor = textColor, Enabled = enabled });
+        }
+
+        static Color ControlPaintLight(Color c)
+        {
+            return Color.FromArgb(Math.Min(255, c.R + 22), Math.Min(255, c.G + 22), Math.Min(255, c.B + 22));
+        }
+
+        void RenderUi(double now)
+        {
+            buttons.Clear();
+            using (var g = Graphics.FromImage(canvas))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.Clear(Bg);
+
+                // Top Header Bar
+                FillCard(g, new Rectangle(20, 16, W - 40, 76), Panel, Line, 14);
+                g.DrawString("UTK 无线图枢", FTitle, new SolidBrush(Text), 42, 32);
+                g.DrawString("SteamVR 控制台 · 高精度持续校准", FSmall, new SolidBrush(Dim), 268, 44);
+
+                AddBtn(g, "tab0", "持续校准", new Rectangle(640, 30, 150, 48), activeTab == 0 ? Accent : Surface, activeTab == 0 ? AccentInk : Text);
+                AddBtn(g, "tab1", "无线图枢", new Rectangle(802, 30, 150, 48), activeTab == 1 ? Accent : Surface, activeTab == 1 ? AccentInk : Text);
+                AddBtn(g, "tab2", "房间扫描", new Rectangle(964, 30, 140, 48), activeTab == 2 ? Accent : Surface, activeTab == 2 ? AccentInk : Text);
+                AddBtn(g, "autolaunch", autoLaunchEnabled ? "自启:开" : "自启:关", new Rectangle(1116, 30, 124, 48), autoLaunchEnabled ? Color.FromArgb(26, 68, 52) : Surface, autoLaunchEnabled ? Ok : Dim);
+
+                if (activeTab == 0) RenderCalibrationTab(g);
+                else if (activeTab == 1) RenderMapHubTab(g);
+                else RenderScanTab(g);
+
+                // Toast bar at bottom
+                if (toastMsg.Length > 0 && now < toastUntil)
+                {
+                    FillCard(g, new Rectangle(20, H - 56, W - 40, 40), Color.FromArgb(28, 54, 82), Accent, 10);
+                    g.DrawString(toastMsg, FNorm, new SolidBrush(Text), 38, H - 48);
+                }
+            }
+        }
+
+        void RenderCalibrationTab(Graphics g)
+        {
+            // Left card: Controls & Device selector
+            FillCard(g, new Rectangle(20, 110, 600, 610), Panel, Line, 14);
+            g.DrawString("高精度持续校准 (Hand-Eye LM + Huber IRLS)", FSec, new SolidBrush(Text), 42, 132);
+
+            string refSn = (refUtkId != OpenVR.k_unTrackedDeviceIndexInvalid && utkSerials.ContainsKey(refUtkId)) ? utkSerials[refUtkId] : "未检测到头显参考 UTK";
+            FillCard(g, new Rectangle(42, 182, 556, 74), Inset, Line, 10);
+            g.DrawString("头显绑定参考 UTK", FSmall, new SolidBrush(Dim), 58, 192);
+            g.DrawString(refSn + "  (共检测到 " + utkIds.Count + " 台追踪器)", FBold, new SolidBrush(Text), 58, 218);
+            AddBtn(g, "cal_ref_next", "切换设备", new Rectangle(470, 196, 112, 46), Surface, Text, utkIds.Count > 1);
+
+            AddBtn(g, "cal_toggle", continuousEnabled ? "暂停持续校准" : "开启持续校准", new Rectangle(42, 276, 270, 64), continuousEnabled ? Color.FromArgb(28, 74, 56) : Accent, continuousEnabled ? Ok : AccentInk);
+            AddBtn(g, "cal_snap", "立即锁定重算", new Rectangle(328, 276, 270, 64), Surface, Text);
+            AddBtn(g, "cal_reset", "重置校准偏移", new Rectangle(42, 358, 556, 52), Inset, Bad);
+
+            FillCard(g, new Rectangle(42, 430, 556, 128), Inset, Line, 10);
+            g.DrawString("当前状态", FSmall, new SolidBrush(Dim), 58, 444);
+            g.DrawString(cal.StatusText, FBold, new SolidBrush(cal.HasValidSolution ? Ok : Warn), 58, 474);
+            string ipcStr = ipc.Connected
+                ? "01spacecalibrator 驱动已连接 (v" + ipc.DriverVersion + ") · 已同步 " + appliedTrackerCount + "/" + utkIds.Count + " 台"
+                : "等待连接 01spacecalibrator 驱动…";
+            g.DrawString(ipcStr, FSmall, new SolidBrush(ipc.Connected ? Ok : Warn), 58, 518);
+
+            g.DrawString("算法特性：Horn 四元数闭式初解 + 12 自由度 LM 非线性优化 + Huber 抗离群\n" +
+                         "速度门限过滤无线延迟 + 64 关键视角多样性池 + 丢追瞬时冻结防跳变", FSmall, new SolidBrush(Dim), 44, 580);
+
+            // Right card: Live Precision Telemetry
+            FillCard(g, new Rectangle(640, 110, 620, 610), Panel, Line, 14);
+            g.DrawString("实时精度与空间变换", FSec, new SolidBrush(Text), 662, 132);
+
+            DrawMetricBox(g, new Rectangle(662, 184, 280, 120), "位置残差 RMS", cal.HasValidSolution ? cal.RmsPosMm.ToString("F1") + " mm" : "--", cal.RmsPosMm < 10 ? Ok : Warn);
+            DrawMetricBox(g, new Rectangle(958, 184, 280, 120), "姿态残差 RMS", cal.HasValidSolution ? cal.RmsRotDeg.ToString("F2") + "°" : "--", cal.RmsRotDeg < 1.0 ? Ok : Warn);
+            DrawMetricBox(g, new Rectangle(662, 320, 280, 120), "多样性关键样本", cal.SampleCount + " / " + ContinuousCalEngine.MaxSamples, Accent);
+            DrawMetricBox(g, new Rectangle(958, 320, 280, 120), "头部覆盖角", cal.MaxAngleSpanDeg.ToString("F0") + "°", cal.MaxAngleSpanDeg >= 18 ? Ok : Warn);
+
+            var wt = cal.WorldTransform;
+            var eul = wt.R.ToEulerDeg();
+            FillCard(g, new Rectangle(662, 460, 576, 236), Inset, Line, 10);
+            g.DrawString("世界空间变换 (UTK SLAM → SteamVR Playspace)", FSmall, new SolidBrush(Dim), 680, 476);
+            g.DrawString(string.Format("平移 (cm):  X = {0:+0.0;-0.0}   Y = {1:+0.0;-0.0}   Z = {2:+0.0;-0.0}", wt.T.X * 100, wt.T.Y * 100, wt.T.Z * 100), FBold, new SolidBrush(Text), 680, 518);
+            g.DrawString(string.Format("旋转 (°) :  Yaw = {0:+0.00;-0.00}   Pitch = {1:+0.00;-0.00}   Roll = {2:+0.00;-0.00}", eul.X, eul.Y, eul.Z), FBold, new SolidBrush(Text), 680, 562);
+            var mt = cal.MountTransform;
+            g.DrawString(string.Format("头显安装偏移 (cm):  ({0:+0.0}, {1:+0.0}, {2:+0.0})", mt.T.X * 100, mt.T.Y * 100, mt.T.Z * 100), FSmall, new SolidBrush(Dim), 680, 616);
+            g.DrawString("配置自动保存至 %LOCALAPPDATA%\\UTK Hub\\space_cal_profile.json", FSmall, new SolidBrush(Dim), 680, 650);
+        }
+
+        void RenderMapHubTab(Graphics g)
+        {
+            bool busy = false;
+            string jobText = "就绪：点击下方按钮即可在 VR 内完成 Wi-Fi 并发拉图、融合与灌回。";
+            int pct = 0;
+            int online = 0, ready = 0;
+            if (hubDev != null)
+            {
+                object jv;
+                var job = hubDev.TryGetValue("pcMapJob", out jv) ? jv as Dictionary<string, object> : null;
+                if (job != null)
+                {
+                    busy = HubApi.Bool(job, "active");
+                    if (HubApi.Str(job, "text").Length > 0) jobText = HubApi.Str(job, "text");
+                    pct = HubApi.Int(job, "percent", 0);
+                }
+                var arr = hubDev.ContainsKey("devices") ? hubDev["devices"] as ArrayList : null;
+                if (arr != null)
+                {
+                    foreach (var o in arr)
+                    {
+                        var d = o as Dictionary<string, object>;
+                        if (d == null) continue;
+                        if (HubApi.Str(d, "track") != "nodata") online++;
+                        if (HubApi.Bool(d, "positionValid")) ready++;
+                    }
+                }
+            }
+
+            // Card 1: One-click map update + default-on fusion with off button
+            FillCard(g, new Rectangle(20, 110, W - 40, 260), Panel, Line, 14);
+            g.DrawString("一键 Wi-Fi 地图更新（当前 " + ready + " / " + online + " 台定位就绪）", FSec, new SolidBrush(Text), 42, 130);
+
+            string mainLbl = fusionEnabled ? "一键拉取、融合并并发灌回全部设备" : "一键同步全部设备（不融合）";
+            AddBtn(g, "hub_evolve", mainLbl, new Rectangle(42, 180, 540, 62), Accent, AccentInk, !busy && ready >= 1);
+            AddBtn(g, "hub_fusion_toggle", fusionEnabled ? "☑ 多台地图融合：已开启（点此关闭）" : "☐ 多台地图融合：已关闭（点此开启）",
+                new Rectangle(602, 180, 460, 62), fusionEnabled ? Color.FromArgb(26, 68, 52) : Surface, fusionEnabled ? Ok : Warn, !busy);
+            AddBtn(g, "hub_cancel", "取消任务", new Rectangle(1080, 180, 156, 62), Inset, Bad, busy);
+
+            g.DrawString(jobText, FNorm, new SolidBrush(busy ? Accent : Text), 42, 266);
+            FillCard(g, new Rectangle(42, 312, W - 84, 22), Inset, Line, 8);
+            if (pct > 0)
+            {
+                int pw = Math.Max(16, (W - 84) * Math.Min(100, pct) / 100);
+                FillCard(g, new Rectangle(42, 312, pw, 22), Accent, Accent, 8);
+            }
+
+            // Card 2: PC Map Library
+            FillCard(g, new Rectangle(20, 390, W - 40, 330), Panel, Line, 14);
+            g.DrawString("电脑地图库（免重扫 · 最多 10 台同时 Wi-Fi 灌图）", FSec, new SolidBrush(Text), 42, 412);
+            string curMapLabel = "暂无本地地图（请先拉取备份）";
+            lock (pcMaps) { if (selectedMapIdx >= 0 && selectedMapIdx < pcMaps.Count) curMapLabel = HubApi.Str(pcMaps[selectedMapIdx], "label"); }
+            FillCard(g, new Rectangle(42, 466, 920, 60), Inset, Line, 10);
+            g.DrawString(curMapLabel, FBold, new SolidBrush(Text), 60, 484);
+            AddBtn(g, "map_prev", "◀ 上一张", new Rectangle(980, 466, 120, 60), Surface, Text, pcMaps.Count > 1);
+            AddBtn(g, "map_next", "下一张 ▶", new Rectangle(1116, 466, 120, 60), Surface, Text, pcMaps.Count > 1);
+
+            AddBtn(g, "hub_push", "Wi-Fi 并发灌入全部在线设备", new Rectangle(42, 554, 420, 64), Accent, AccentInk, !busy && online >= 1 && pcMaps.Count > 0);
+            AddBtn(g, "hub_pull", "仅 Wi-Fi 并发拉取备份", new Rectangle(484, 554, 340, 64), Surface, Text, !busy && ready >= 1);
+
+            g.DrawString("提示：UTK Hub 后台需运行在 127.0.0.1:19010（启动 UTK-Hub.exe 即可自动拉起）。", FSmall, new SolidBrush(Dim), 42, 650);
+        }
+
+        void RenderScanTab(Graphics g)
+        {
+            FillCard(g, new Rectangle(20, 110, W - 40, 610), Panel, Line, 14);
+            g.DrawString("头显内 8 区房间扫描进度", FSec, new SolidBrush(Text), 42, 132);
+            string stage = hubMb != null ? HubApi.Str(hubMb, "stage") : "";
+            int area = hubMb != null ? HubApi.Int(hubMb, "area", -1) : -1;
+            int marks = hubMb != null ? HubApi.Int(hubMb, "marks", 0) : 0;
+            string sayText = hubMb != null && HubApi.Str(hubMb, "text").Length > 0 ? HubApi.Str(hubMb, "text") : "换新房间时在 UTK Hub 启动扫描后，此处会同步显示大号 8 区引导格子。";
+            bool active = hubMb != null && HubApi.Bool(hubMb, "active");
+
+            FillCard(g, new Rectangle(42, 184, 960, 64), Inset, Line, 10);
+            g.DrawString(sayText, FBold, new SolidBrush(Text), 60, 204);
+            AddBtn(g, "scan_cancel", "取消扫描", new Rectangle(1022, 184, 214, 64), Inset, Bad, active);
+
+            string[] names = { "低 · 前", "低 · 右", "低 · 后", "低 · 左", "高 · 前", "高 · 右", "高 · 后", "高 · 左" };
+            for (int i = 0; i < 8; i++)
+            {
+                int col = i % 4, row = i / 4;
+                var rc = new Rectangle(42 + col * 304, 276 + row * 212, 286, 194);
+                bool done = area > i || stage == "saving" || stage == "done";
+                bool now = area == i && (stage == "scan" || stage == "turn");
+                FillCard(g, rc, now ? Color.FromArgb(32, 60, 92) : Inset, now ? Accent : done ? Ok : Line, 12);
+                g.DrawString(names[i], FBold, new SolidBrush(now ? Text : done ? Ok : Dim), rc.X + 18, rc.Y + 14);
+                string prog = done ? "完成 (8/8)" : now ? (marks + " / 8") : "等待";
+                DrawCentered(g, prog, FBigNum, done ? Ok : now ? Accent : Dim, new Rectangle(rc.X, rc.Y + 56, rc.Width, 110));
+            }
+        }
+
+        void DrawMetricBox(Graphics g, Rectangle rc, string title, string val, Color valColor)
+        {
+            FillCard(g, rc, Inset, Line, 10);
+            g.DrawString(title, FSmall, new SolidBrush(Dim), rc.X + 18, rc.Y + 16);
+            g.DrawString(val, FBigNum, new SolidBrush(valColor), rc.X + 18, rc.Y + 54);
+        }
+
+        void PushCanvasToOverlay(CVROverlay ov)
+        {
+            var data = canvas.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int total = W * H * 4;
+                Marshal.Copy(data.Scan0, rgbaBuf, 0, total);
+                // Convert BGRA (GDI+) -> RGBA (OpenVR SetOverlayRaw)
+                for (int i = 0; i < total; i += 4)
+                {
+                    byte b = rgbaBuf[i];
+                    rgbaBuf[i] = rgbaBuf[i + 2];
+                    rgbaBuf[i + 2] = b;
+                }
+            }
+            finally { canvas.UnlockBits(data); }
+
+            GCHandle pin = GCHandle.Alloc(rgbaBuf, GCHandleType.Pinned);
+            try { ov.SetOverlayRaw(overlayHandle, pin.AddrOfPinnedObject(), W, H, 4); }
+            finally { pin.Free(); }
+        }
+
+        static GraphicsPath RoundedPath(Rectangle r, int rad)
+        {
+            var p = new GraphicsPath();
+            int d = rad * 2;
+            p.AddArc(r.Left, r.Top, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        static void FillCard(Graphics g, Rectangle r, Color fill, Color border, int rad)
+        {
+            using (var p = RoundedPath(r, rad))
+            using (var b = new SolidBrush(fill))
+            using (var pen = new Pen(border, 1.5f))
+            {
+                g.FillPath(b, p);
+                g.DrawPath(pen, p);
+            }
+        }
+
+        static void DrawCentered(Graphics g, string text, Font f, Color c, Rectangle rc)
+        {
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (var b = new SolidBrush(c))
+                g.DrawString(text, f, b, rc, sf);
+        }
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            if (args.Length > 0)
+            {
+                string cmd = args[0].ToLowerInvariant();
+                if (cmd == "--selftest") return RunSelfTest();
+                if (cmd == "--register") return RegisterManifest(true);
+                if (cmd == "--unregister") return RegisterManifest(false);
+            }
+            return new OverlayApp().RunOverlay();
+        }
+    }
+}
