@@ -785,8 +785,9 @@ namespace UtkHub
         Process backend;
         volatile bool closing;
         MapSyncDialog syncDialog;
-        bool serviceRunning, mapSyncActive, pcMapActive, roomActive, roomStarting, calibrationReady, mapDistributionReady;
-        bool pcMapsLoaded;
+        bool serviceRunning, serviceBusy, mapSyncActive, pcMapActive, roomActive, roomStarting, calibrationReady, mapDistributionReady;
+        bool pcMapsLoaded, pcMapsLoading;
+        long lastVrCheckTicks;
         string lastPcLogSig = "";
         static readonly string[,] StepNames = { { "prepare", "准备设备" }, { "scan", "房间扫描" }, { "saving", "保存地图" }, { "sync", "分发地图" } };
 
@@ -1177,18 +1178,23 @@ namespace UtkHub
             return null;
         }
 
-        void RefreshVrOverlayStatus()
+        void RefreshVrOverlayStatus(bool force = false)
         {
+            long nowTicks = Environment.TickCount;
+            if (!force && Math.Abs(nowTicks - lastVrCheckTicks) < 1500) return;
+            lastVrCheckTicks = nowTicks;
             bool running = Process.GetProcessesByName("UtkVrOverlay").Length > 0;
             bool steamVr = Process.GetProcessesByName("vrserver").Length > 0;
             string exe = FindVrOverlayExe();
             btnVrOverlayToggle.Enabled = exe != null;
-            btnVrOverlayToggle.Text = running ? "关闭 VR 仪表盘" : "启动 VR 仪表盘";
+            string btnTxt = running ? "关闭 VR 仪表盘" : "启动 VR 仪表盘";
+            if (btnVrOverlayToggle.Text != btnTxt) btnVrOverlayToggle.Text = btnTxt;
             btnVrOverlayToggle.BackColor = running ? Color.FromArgb(26, 68, 52) : Theme.Accent;
             btnVrOverlayToggle.ForeColor = running ? Theme.Ok : Theme.AccentInk;
-            vrOverlayStatus.Text = exe == null ? "未找到 UtkVrOverlay.exe"
+            string stTxt = exe == null ? "未找到 UtkVrOverlay.exe"
                 : running ? "运行中（在 SteamVR 底部栏点图标打开）"
                 : steamVr ? "SteamVR 已运行 · 点左侧启动" : "等待 SteamVR 启动";
+            if (vrOverlayStatus.Text != stTxt) vrOverlayStatus.Text = stTxt;
             vrOverlayStatus.ForeColor = running ? Theme.Ok : steamVr ? Theme.Accent : Theme.Dim;
         }
 
@@ -1198,7 +1204,7 @@ namespace UtkHub
             if (procs.Length > 0)
             {
                 foreach (var p in procs) { try { p.Kill(); } catch { } }
-                RefreshVrOverlayStatus();
+                RefreshVrOverlayStatus(true);
                 return;
             }
             string exe = FindVrOverlayExe();
@@ -1214,7 +1220,7 @@ namespace UtkHub
                 Process.Start(psi);
             }
             catch (Exception ex) { MessageBox.Show(this, "启动 VR 仪表盘失败：" + ex.Message, "UTK Hub"); }
-            RefreshVrOverlayStatus();
+            RefreshVrOverlayStatus(true);
         }
 
         void ToggleVrAutoLaunch()
@@ -1248,6 +1254,8 @@ namespace UtkHub
 
         void RefreshPcMapsAsync()
         {
+            if (pcMapsLoading) return;
+            pcMapsLoading = true;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
@@ -1282,6 +1290,7 @@ namespace UtkHub
                     });
                 }
                 catch { }
+                finally { pcMapsLoading = false; }
             });
         }
 
@@ -1414,9 +1423,17 @@ namespace UtkHub
             serviceRunning = service;
             calibrationReady = service && debug;
             mapDistributionReady = Api.Bool(dev, "mapSyncReady");
+            object svcJobVal;
+            var svcJob = dev.TryGetValue("serviceJob", out svcJobVal) ? svcJobVal as Dictionary<string, object> : null;
+            serviceBusy = Api.Bool(svcJob, "busy");
             if (mb != null) roomActive = Api.Bool(mb, "active");
-            svcDot.BackColor = service ? Theme.Ok : Theme.Bad;
-            svcText.Text = !service ? "服务未运行" : debug ? "服务运行中" : "服务未开启调试模式";
+            svcDot.BackColor = !service ? Theme.Bad : mapDistributionReady ? Theme.Ok : Theme.Warn;
+            string nextSvcText = serviceBusy ? "服务切换中…"
+                : !service ? "服务未运行"
+                : !debug ? "服务未开启调试模式"
+                : !mapDistributionReady ? "服务未支持传图（请重启服务）"
+                : "服务运行中";
+            if (svcText.Text != nextSvcText) svcText.Text = nextSvcText;
             object syncValue;
             var sync = dev.TryGetValue("mapSync", out syncValue) ? syncValue as Dictionary<string, object> : null;
             mapSyncActive = Api.Bool(sync, "active");
@@ -1451,8 +1468,9 @@ namespace UtkHub
             }
             if (!pcMapsLoaded || (wasPcActive && !pcMapActive)) RefreshPcMapsAsync();
 
-            bool busy = mapSyncActive || pcMapActive || roomActive || roomStarting;
-            btnSvcToggle.Text = service ? "停止服务" : "启动服务";
+            bool busy = serviceBusy || mapSyncActive || pcMapActive || roomActive || roomStarting;
+            string svcBtnTxt = serviceBusy ? "切换中…" : service ? "停止服务" : "启动服务";
+            if (btnSvcToggle.Text != svcBtnTxt) btnSvcToggle.Text = svcBtnTxt;
             btnSvcToggle.BackColor = service ? Theme.Inset : Theme.Surface;
             btnSvcToggle.Enabled = !busy;
             btnOffAll.Enabled = service && !busy;
@@ -1477,13 +1495,15 @@ namespace UtkHub
             int total = list.Rows.Count;
             int online = list.Rows.FindAll(row => row.Track != "nodata").Count;
             int trackingCount = list.Rows.FindAll(row => row.PositionValid).Count;
-            countLabel.Text = online + " 台在线" + (online > 0 ? " · " + trackingCount + " 台定位中" : "");
+            string nextCount = online + " 台在线" + (online > 0 ? " · " + trackingCount + " 台定位中" : "");
+            if (countLabel.Text != nextCount) countLabel.Text = nextCount;
             if (list.Height != list.WantedHeight) list.Height = list.WantedHeight;
             list.Invalidate();
             btnSync.Enabled = mapDistributionReady && !busy && online >= 2;
             btnEvolve.Enabled = mapDistributionReady && !busy && trackingCount >= 1;
-            btnEvolve.Text = (chkFusion.Checked ? "一键拉取、融合并灌回" : "一键同步全部设备（不融合）")
+            string nextEvolveText = (chkFusion.Checked ? "一键拉取、融合并灌回" : "一键同步全部设备（不融合）")
                 + (total > 0 ? "（" + trackingCount + "/" + total + "台就绪）" : "");
+            if (btnEvolve.Text != nextEvolveText) btnEvolve.Text = nextEvolveText;
             btnPcPull.Enabled = !busy && trackingCount >= 1;
             btnPcPush.Enabled = mapDistributionReady && !busy && online >= 1 && pcMapPaths.Count > 0;
             btnPcCancel.Enabled = pcMapActive;
