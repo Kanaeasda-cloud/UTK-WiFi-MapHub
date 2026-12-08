@@ -930,10 +930,13 @@ def start_pc_evolve(fusion: bool, source_ip: str = "") -> dict:
             )
             push_dir = fused_dir
             map_id = mres["map_id"]
+            conf_score = mres.get("confidence_score")
+            conf_txt = f" · 可信度 {conf_score}/100" if conf_score is not None else ""
+            fused_shared = mres.get("fused_shared_mappoints", 0)
             job.update(
-                f"融合完成：地图 {map_id}（{mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点，融合 {mres['sources_merged']} 台）",
+                f"融合完成：地图 {map_id}（{mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点，融合 {mres['sources_merged']} 台{conf_txt}）",
                 50,
-                f"融合完成：+{mres['added_keyframes']}帧/+{mres['added_mappoints']}点 -> 共 {mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点",
+                f"融合完成：+{mres['added_keyframes']}帧/+{mres['added_mappoints']}点/交叉融合{fused_shared}点 -> 共 {mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点{conf_txt}",
             )
         else:
             push_dir = pulled_dirs[0]
