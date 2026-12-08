@@ -762,6 +762,9 @@ namespace UtkHub
         readonly Panel mapHubPanel = new Panel();
         readonly TableLayoutPanel scanPanel = new TableLayoutPanel();
         readonly CheckBox chkFusion = new CheckBox();
+        readonly CheckBox chkVrAutoLaunch = new CheckBox();
+        readonly Button btnVrOverlayToggle;
+        readonly Label vrOverlayStatus = new Label();
         readonly Button btnFusionToggle, btnEvolve, btnPcCancel, btnPcRefresh, btnPcPush, btnPcPull;
         readonly ComboBox pcMapCombo = new ComboBox();
         readonly ComboBox pcTargetCombo = new ComboBox();
@@ -891,10 +894,31 @@ namespace UtkHub
             // === TAB 1: Map Hub & Fusion (Clean Daily View) ===
             mapHubPanel.Dock = DockStyle.Fill;
             mapHubPanel.BackColor = Theme.Panel;
-            var hubLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Theme.Panel, Margin = Padding.Empty };
+            var hubLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, BackColor = Theme.Panel, Margin = Padding.Empty };
+            hubLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hubLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hubLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hubLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+            // Card 0: SteamVR Dashboard Overlay & Continuous Calibration toggle
+            var cardVr = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Padding = new Padding(12, 8, 12, 8), Margin = new Padding(0, 4, 0, 8) };
+            var vrTitle = new Label { Text = "SteamVR 仪表盘与持续校准", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 6, 10, 0) };
+            btnVrOverlayToggle = Theme.MakeButton("启动 VR 仪表盘", Theme.Accent);
+            btnVrOverlayToggle.Font = Theme.Small;
+            chkVrAutoLaunch.Text = "随 SteamVR 自启动";
+            chkVrAutoLaunch.Checked = true;
+            chkVrAutoLaunch.AutoSize = true;
+            chkVrAutoLaunch.ForeColor = Theme.Text;
+            chkVrAutoLaunch.Font = Theme.Small;
+            chkVrAutoLaunch.Margin = new Padding(8, 6, 8, 0);
+            vrOverlayStatus.Text = "未启动";
+            vrOverlayStatus.ForeColor = Theme.Dim;
+            vrOverlayStatus.Font = Theme.Small;
+            vrOverlayStatus.AutoSize = true;
+            vrOverlayStatus.Margin = new Padding(4, 6, 0, 0);
+            btnVrOverlayToggle.Click += delegate { ToggleVrOverlay(); };
+            chkVrAutoLaunch.Click += delegate { ToggleVrAutoLaunch(); };
+            cardVr.Controls.AddRange(new Control[] { vrTitle, btnVrOverlayToggle, chkVrAutoLaunch, vrOverlayStatus });
 
             // Card 1: One-click map evolution & fusion
             var card1 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 4, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 4, 0, 10) };
@@ -979,9 +1003,10 @@ namespace UtkHub
             card3.Controls.Add(c3Title, 0, 0);
             card3.Controls.Add(pcLogBox, 0, 1);
 
-            hubLayout.Controls.Add(card1, 0, 0);
-            hubLayout.Controls.Add(card2, 0, 1);
-            hubLayout.Controls.Add(card3, 0, 2);
+            hubLayout.Controls.Add(cardVr, 0, 0);
+            hubLayout.Controls.Add(card1, 0, 1);
+            hubLayout.Controls.Add(card2, 0, 2);
+            hubLayout.Controls.Add(card3, 0, 3);
             mapHubPanel.Controls.Add(hubLayout);
 
             btnEvolve.Click += delegate
@@ -1135,6 +1160,83 @@ namespace UtkHub
             tabScanBtn.BackColor = !showMapHub ? Theme.Accent : Theme.Surface;
             tabScanBtn.ForeColor = !showMapHub ? Theme.AccentInk : Theme.Text;
             tabScanBtn.FlatAppearance.BorderColor = !showMapHub ? Theme.Accent : Theme.Line;
+        }
+
+        string FindVrOverlayExe()
+        {
+            string dir = AppDomain.CurrentDomain.BaseDirectory;
+            string[] cands = {
+                Path.Combine(dir, "overlay", "UtkVrOverlay.exe"),
+                Path.Combine(dir, "..", "overlay", "UtkVrOverlay.exe"),
+                Path.Combine(dir, "UtkVrOverlay.exe")
+            };
+            foreach (var c in cands)
+            {
+                try { string f = Path.GetFullPath(c); if (File.Exists(f)) return f; } catch { }
+            }
+            return null;
+        }
+
+        void RefreshVrOverlayStatus()
+        {
+            bool running = Process.GetProcessesByName("UtkVrOverlay").Length > 0;
+            bool steamVr = Process.GetProcessesByName("vrserver").Length > 0;
+            string exe = FindVrOverlayExe();
+            btnVrOverlayToggle.Enabled = exe != null;
+            btnVrOverlayToggle.Text = running ? "关闭 VR 仪表盘" : "启动 VR 仪表盘";
+            btnVrOverlayToggle.BackColor = running ? Color.FromArgb(26, 68, 52) : Theme.Accent;
+            btnVrOverlayToggle.ForeColor = running ? Theme.Ok : Theme.AccentInk;
+            vrOverlayStatus.Text = exe == null ? "未找到 UtkVrOverlay.exe"
+                : running ? "运行中（在 SteamVR 底部栏点图标打开）"
+                : steamVr ? "SteamVR 已运行 · 点左侧启动" : "等待 SteamVR 启动";
+            vrOverlayStatus.ForeColor = running ? Theme.Ok : steamVr ? Theme.Accent : Theme.Dim;
+        }
+
+        void ToggleVrOverlay()
+        {
+            var procs = Process.GetProcessesByName("UtkVrOverlay");
+            if (procs.Length > 0)
+            {
+                foreach (var p in procs) { try { p.Kill(); } catch { } }
+                RefreshVrOverlayStatus();
+                return;
+            }
+            string exe = FindVrOverlayExe();
+            if (exe == null) { MessageBox.Show(this, "找不到 overlay\\UtkVrOverlay.exe。", "UTK Hub"); return; }
+            if (Process.GetProcessesByName("vrserver").Length == 0)
+            {
+                MessageBox.Show(this, "SteamVR 当前未运行。请先启动 SteamVR，之后它会自动拉起，或再点此按钮启动。", "UTK Hub");
+                return;
+            }
+            try
+            {
+                var psi = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(exe) };
+                Process.Start(psi);
+            }
+            catch (Exception ex) { MessageBox.Show(this, "启动 VR 仪表盘失败：" + ex.Message, "UTK Hub"); }
+            RefreshVrOverlayStatus();
+        }
+
+        void ToggleVrAutoLaunch()
+        {
+            string exe = FindVrOverlayExe();
+            if (exe == null) { MessageBox.Show(this, "找不到 overlay\\UtkVrOverlay.exe。", "UTK Hub"); return; }
+            bool enable = chkVrAutoLaunch.Checked;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo(exe, enable ? "--register" : "--unregister")
+                    { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(exe) };
+                    var p = Process.Start(psi);
+                    p.WaitForExit(6000);
+                    BeginInvoke((Action)delegate { vrOverlayStatus.Text = enable ? "已开启随 SteamVR 自启动" : "已关闭随 SteamVR 自启动"; });
+                }
+                catch (Exception ex)
+                {
+                    BeginInvoke((Action)delegate { MessageBox.Show(this, "设置自启动失败：" + ex.Message, "UTK Hub"); });
+                }
+            });
         }
 
         void SyncFusionUi()
@@ -1302,6 +1404,7 @@ namespace UtkHub
 
         void Apply(Dictionary<string, object> dev, Dictionary<string, object> mb)
         {
+            RefreshVrOverlayStatus();
             if (dev == null)
             {
                 svcDot.BackColor = Theme.Dim; svcText.Text = "后台启动中…";
