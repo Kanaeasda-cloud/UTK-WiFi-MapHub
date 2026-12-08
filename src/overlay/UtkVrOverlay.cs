@@ -109,9 +109,12 @@ namespace UtkVrOverlay
 
         ulong overlayHandle, thumbHandle;
         bool running = true;
-        int activeTab = 0; // 0=持续校准, 1=无线图枢, 2=房间扫描
-        bool continuousEnabled = true;
-        bool fusionEnabled = true; // 默认勾选
+        int activeTab = 0; // 0=空间校准, 1=无线图枢, 2=房间扫描
+        bool continuousEnabled = false; // 持续校准默认关闭
+        bool handCalActive = false;     // 手柄 + UTK 一次校准流程进行中
+        bool handCalUseLeft = false;    // false=右手柄, true=左手柄
+        const int HandCalTargetSamples = 50;
+        bool fusionEnabled = true;      // 地图融合默认勾选
         bool autoLaunchEnabled = true;
         bool forceSolveNext;
         PointF hoverPt = new PointF(-1, -1);
@@ -119,6 +122,8 @@ namespace UtkVrOverlay
         // OpenVR device discovery
         readonly List<uint> utkIds = new List<uint>();
         readonly Dictionary<uint, string> utkSerials = new Dictionary<uint, string>();
+        uint leftCtrlId = OpenVR.k_unTrackedDeviceIndexInvalid;
+        uint rightCtrlId = OpenVR.k_unTrackedDeviceIndexInvalid;
         uint refUtkId = OpenVR.k_unTrackedDeviceIndexInvalid;
         string preferredRefSerial = "";
         SE3 appliedWorldTransform = SE3.Identity;
@@ -135,9 +140,13 @@ namespace UtkVrOverlay
         string toastMsg = "";
         double toastUntil;
 
-        // Offscreen RGBA buffer for IVROverlay.SetOverlayRaw
+        // Double-buffered permanently-pinned RGBA buffers for flicker-free IVROverlay.SetOverlayRaw
         readonly Bitmap canvas = new Bitmap(W, H, PixelFormat.Format32bppArgb);
-        readonly byte[] rgbaBuf = new byte[W * H * 4];
+        readonly byte[] rgbaBufA = new byte[W * H * 4];
+        readonly byte[] rgbaBufB = new byte[W * H * 4];
+        GCHandle pinA, pinB;
+        bool useBufA = true;
+        string lastHoverBtnId = "";
         bool dirty = true;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -332,6 +341,8 @@ namespace UtkVrOverlay
                 var scale = new HmdVector2_t { v0 = W, v1 = H };
                 ov.SetOverlayMouseScale(overlayHandle, ref scale);
                 ov.SetOverlayFromFile(thumbHandle, iconPath);
+                pinA = GCHandle.Alloc(rgbaBufA, GCHandleType.Pinned);
+                pinB = GCHandle.Alloc(rgbaBufB, GCHandleType.Pinned);
 
                 // Load saved space calibration profile if present
                 SE3 savedW, savedM;
@@ -378,7 +389,7 @@ namespace UtkVrOverlay
                     OpenVR.System.GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin.TrackingUniverseRawAndUncalibrated, 0f, poses);
                     StepContinuousCalibration(poses, now);
 
-                    // 4. Poll Overlay mouse/laser events
+                    // 4. Poll Overlay mouse/laser events (only mark dirty when hovered button actually changes!)
                     var ovEv = new VREvent_t();
                     while (ov.PollNextOverlayEvent(overlayHandle, ref ovEv, evSize))
                     {
@@ -386,17 +397,25 @@ namespace UtkVrOverlay
                         if (et == EVREventType.VREvent_MouseMove)
                         {
                             hoverPt = new PointF(ovEv.data.mouse.x, H - ovEv.data.mouse.y);
-                            dirty = true;
+                            string hid = FindHoverButtonId(hoverPt);
+                            if (hid != lastHoverBtnId)
+                            {
+                                lastHoverBtnId = hid;
+                                dirty = true;
+                            }
                         }
                         else if (et == EVREventType.VREvent_MouseButtonDown)
                         {
-                            HandleClick(ovEv.data.mouse.x, H - ovEv.data.mouse.y);
+                            hoverPt = new PointF(ovEv.data.mouse.x, H - ovEv.data.mouse.y);
+                            HandleClick(hoverPt.X, hoverPt.Y);
                             dirty = true;
                         }
                     }
 
-                    // 5. Render dashboard UI when visible & dirty (or ~5 Hz refresh)
-                    if (ov.IsOverlayVisible(overlayHandle) && (dirty || now - lastRedraw > 0.2))
+                    // 5. Render dashboard UI only when visible, throttled to prevent SetOverlayRaw flicker
+                    double minInterval = handCalActive ? 0.12 : 0.10;
+                    bool periodicRefresh = (now - lastRedraw > (handCalActive ? 0.25 : 1.0));
+                    if (ov.IsOverlayVisible(overlayHandle) && ((dirty && now - lastRedraw >= minInterval) || periodicRefresh))
                     {
                         RenderUi(now);
                         PushCanvasToOverlay(ov);
@@ -410,6 +429,8 @@ namespace UtkVrOverlay
             }
             finally
             {
+                if (pinA.IsAllocated) pinA.Free();
+                if (pinB.IsAllocated) pinB.Free();
                 ipc.Dispose();
                 OpenVR.Shutdown();
             }
@@ -420,24 +441,23 @@ namespace UtkVrOverlay
             utkIds.Clear();
             utkSerials.Clear();
             var sys = OpenVR.System;
+            leftCtrlId = sys.GetTrackedDeviceIndexForControllerRole(ETrackedControllerRole.LeftHand);
+            rightCtrlId = sys.GetTrackedDeviceIndexForControllerRole(ETrackedControllerRole.RightHand);
+            // Fallback: scan GenericController if roles not assigned yet
             for (uint i = 1; i < OpenVR.k_unMaxTrackedDeviceCount; i++)
             {
                 if (!sys.IsTrackedDeviceConnected(i)) continue;
                 var cls = sys.GetTrackedDeviceClass(i);
+                if (cls == ETrackedDeviceClass.Controller)
+                {
+                    if (rightCtrlId == OpenVR.k_unTrackedDeviceIndexInvalid && i != leftCtrlId) rightCtrlId = i;
+                    else if (leftCtrlId == OpenVR.k_unTrackedDeviceIndexInvalid && i != rightCtrlId) leftCtrlId = i;
+                    continue;
+                }
                 if (cls != ETrackedDeviceClass.GenericTracker) continue;
                 string sn = GetProp(sys, i, ETrackedDeviceProperty.Prop_SerialNumber_String);
-                string model = GetProp(sys, i, ETrackedDeviceProperty.Prop_ModelNumber_String);
-                string mfg = GetProp(sys, i, ETrackedDeviceProperty.Prop_ManufacturerName_String);
-                bool isUtk = sn.StartsWith("FA", StringComparison.OrdinalIgnoreCase)
-                    || sn.IndexOf("UTK", StringComparison.OrdinalIgnoreCase) >= 0
-                    || model.IndexOf("Ultimate", StringComparison.OrdinalIgnoreCase) >= 0
-                    || model.IndexOf("UTK", StringComparison.OrdinalIgnoreCase) >= 0
-                    || mfg.IndexOf("HTC", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (isUtk || cls == ETrackedDeviceClass.GenericTracker)
-                {
-                    utkIds.Add(i);
-                    utkSerials[i] = sn.Length > 0 ? sn : ("Tracker #" + i);
-                }
+                utkIds.Add(i);
+                utkSerials[i] = sn.Length > 0 ? sn : ("Tracker #" + i);
             }
             if (refUtkId == OpenVR.k_unTrackedDeviceIndexInvalid || !utkIds.Contains(refUtkId))
             {
@@ -464,27 +484,44 @@ namespace UtkVrOverlay
 
         void StepContinuousCalibration(TrackedDevicePose_t[] poses, double now)
         {
-            if (!continuousEnabled || refUtkId == OpenVR.k_unTrackedDeviceIndexInvalid) return;
-            var hmd = poses[OpenVR.k_unTrackedDeviceIndex_Hmd];
+            if ((!handCalActive && !continuousEnabled) || refUtkId == OpenVR.k_unTrackedDeviceIndexInvalid) return;
+
+            uint refDevId = handCalActive
+                ? (handCalUseLeft ? leftCtrlId : rightCtrlId)
+                : OpenVR.k_unTrackedDeviceIndex_Hmd;
+            if (refDevId == OpenVR.k_unTrackedDeviceIndexInvalid || refDevId >= poses.Length) return;
+
+            var refDev = poses[refDevId];
             var trk = poses[refUtkId];
-            if (!hmd.bDeviceIsConnected || !hmd.bPoseIsValid || !trk.bDeviceIsConnected || !trk.bPoseIsValid)
+            if (!refDev.bDeviceIsConnected || !refDev.bPoseIsValid || !trk.bDeviceIsConnected || !trk.bPoseIsValid)
             {
                 cal.NotifyTrackingInvalid(now);
                 return;
             }
-            SE3 refPose = FromOpenVrPose(hmd.mDeviceToAbsoluteTracking);
+            SE3 refPose = FromOpenVrPose(refDev.mDeviceToAbsoluteTracking);
             SE3 trackedPose = FromOpenVrPose(trk.mDeviceToAbsoluteTracking);
             // Undo our currently applied transform in closed form to recover raw UTK SLAM pose
             SE3 rawTargetPose = hasAppliedTransform ? (appliedWorldTransform.Inverse() * trackedPose) : trackedPose;
 
-            bool force = forceSolveNext;
+            bool force = forceSolveNext || (handCalActive && cal.SampleCount >= HandCalTargetSamples - 1);
             forceSolveNext = false;
-            if (cal.Feed(refPose, rawTargetPose, now, force))
+            bool solved = cal.Feed(refPose, rawTargetPose, now, force);
+            if (handCalActive) dirty = true;
+
+            if (solved)
             {
                 appliedWorldTransform = cal.WorldTransform;
                 hasAppliedTransform = true;
                 ApplyTransformToAllUtks(now);
-                if (now - lastSaveTime > 10.0 || force)
+                if (handCalActive && cal.SampleCount >= HandCalTargetSamples)
+                {
+                    handCalActive = false;
+                    string sn = utkSerials.ContainsKey(refUtkId) ? utkSerials[refUtkId] : "";
+                    SpaceCalProfileStore.Save(sn, cal.WorldTransform, cal.MountTransform);
+                    try { Console.Beep(1320, 120); Console.Beep(1760, 180); } catch { }
+                    Toast("手柄校准完成！误差 " + cal.RmsPosMm.ToString("F1") + " mm / " + cal.RmsRotDeg.ToString("F2") + "°，已同步全部追踪器");
+                }
+                else if (now - lastSaveTime > 10.0 || force)
                 {
                     lastSaveTime = now;
                     string sn = utkSerials.ContainsKey(refUtkId) ? utkSerials[refUtkId] : "";
@@ -525,10 +562,10 @@ namespace UtkVrOverlay
                             if (selectedMapIdx >= pcMaps.Count) selectedMapIdx = Math.Max(0, pcMaps.Count - 1);
                         }
                     }
-                    dirty = true;
+                    if (activeTab != 0) dirty = true;
                 }
                 catch { }
-                Thread.Sleep(600);
+                Thread.Sleep(800);
             }
         }
 
@@ -549,15 +586,54 @@ namespace UtkVrOverlay
                     case "tab0": activeTab = 0; break;
                     case "tab1": activeTab = 1; break;
                     case "tab2": activeTab = 2; break;
+                    case "hand_left":
+                        handCalUseLeft = true;
+                        Toast("已选择：左手柄 + UTK 校准");
+                        break;
+                    case "hand_right":
+                        handCalUseLeft = false;
+                        Toast("已选择：右手柄 + UTK 校准");
+                        break;
+                    case "hand_start":
+                        if (handCalActive)
+                        {
+                            handCalActive = false;
+                            Toast("已取消手柄校准");
+                        }
+                        else
+                        {
+                            uint cid = handCalUseLeft ? leftCtrlId : rightCtrlId;
+                            if (cid == OpenVR.k_unTrackedDeviceIndexInvalid)
+                            {
+                                Toast("未检测到" + (handCalUseLeft ? "左" : "右") + "手柄，请先唤醒手柄");
+                            }
+                            else if (refUtkId == OpenVR.k_unTrackedDeviceIndexInvalid)
+                            {
+                                Toast("未检测到 UTK 追踪器，请先开机连接");
+                            }
+                            else
+                            {
+                                continuousEnabled = false;
+                                cal.Reset(true);
+                                handCalActive = true;
+                                try { Console.Beep(880, 100); } catch { }
+                                Toast("请把 UTK 紧贴在" + (handCalUseLeft ? "左" : "右") + "手柄上，缓慢画 8 字转动手腕…");
+                            }
+                        }
+                        break;
                     case "cal_toggle":
+                        if (handCalActive) handCalActive = false;
                         continuousEnabled = !continuousEnabled;
-                        Toast(continuousEnabled ? "已开启高精度持续校准" : "已暂停持续校准（保持当前偏移）");
+                        if (continuousEnabled) cal.Reset(true);
+                        Toast(continuousEnabled ? "已开启持续校准（头显绑定 UTK）" : "已关闭持续校准（保持当前校准偏移）");
                         break;
                     case "cal_snap":
                         forceSolveNext = true;
                         Toast("已请求立即重新锁定校准");
                         break;
                     case "cal_reset":
+                        handCalActive = false;
+                        continuousEnabled = false;
                         cal.Reset(false);
                         hasAppliedTransform = false;
                         appliedWorldTransform = SE3.Identity;
@@ -660,9 +736,9 @@ namespace UtkVrOverlay
                 // Top Header Bar
                 FillCard(g, new Rectangle(20, 16, W - 40, 76), Panel, Line, 14);
                 g.DrawString("UTK 无线图枢", FTitle, new SolidBrush(Text), 42, 32);
-                g.DrawString("SteamVR 控制台 · 高精度持续校准", FSmall, new SolidBrush(Dim), 268, 44);
+                g.DrawString("SteamVR 控制台 · 手柄校准与无线图枢", FSmall, new SolidBrush(Dim), 268, 44);
 
-                AddBtn(g, "tab0", "持续校准", new Rectangle(640, 30, 150, 48), activeTab == 0 ? Accent : Surface, activeTab == 0 ? AccentInk : Text);
+                AddBtn(g, "tab0", "空间校准", new Rectangle(640, 30, 150, 48), activeTab == 0 ? Accent : Surface, activeTab == 0 ? AccentInk : Text);
                 AddBtn(g, "tab1", "无线图枢", new Rectangle(802, 30, 150, 48), activeTab == 1 ? Accent : Surface, activeTab == 1 ? AccentInk : Text);
                 AddBtn(g, "tab2", "房间扫描", new Rectangle(964, 30, 140, 48), activeTab == 2 ? Accent : Surface, activeTab == 2 ? AccentInk : Text);
                 AddBtn(g, "autolaunch", autoLaunchEnabled ? "自启:开" : "自启:关", new Rectangle(1116, 30, 124, 48), autoLaunchEnabled ? Color.FromArgb(26, 68, 52) : Surface, autoLaunchEnabled ? Ok : Dim);
@@ -682,30 +758,58 @@ namespace UtkVrOverlay
 
         void RenderCalibrationTab(Graphics g)
         {
-            // Left card: Controls & Device selector
+            // Left card: WaveHub-style Left/Right Controller + UTK Guided Calibration + Optional Continuous Cal (OFF by default)
             FillCard(g, new Rectangle(20, 110, 600, 610), Panel, Line, 14);
-            g.DrawString("高精度持续校准 (Hand-Eye LM + Huber IRLS)", FSec, new SolidBrush(Text), 42, 132);
+            g.DrawString("手柄 + 追踪器 快速校准（WaveHub 风格）", FSec, new SolidBrush(Text), 42, 130);
 
-            string refSn = (refUtkId != OpenVR.k_unTrackedDeviceIndexInvalid && utkSerials.ContainsKey(refUtkId)) ? utkSerials[refUtkId] : "未检测到头显参考 UTK";
-            FillCard(g, new Rectangle(42, 182, 556, 74), Inset, Line, 10);
-            g.DrawString("头显绑定参考 UTK", FSmall, new SolidBrush(Dim), 58, 192);
-            g.DrawString(refSn + "  (共检测到 " + utkIds.Count + " 台追踪器)", FBold, new SolidBrush(Text), 58, 218);
-            AddBtn(g, "cal_ref_next", "切换设备", new Rectangle(470, 196, 112, 46), Surface, Text, utkIds.Count > 1);
+            // Row 1: Choose Left or Right Controller
+            bool hasL = leftCtrlId != OpenVR.k_unTrackedDeviceIndexInvalid;
+            bool hasR = rightCtrlId != OpenVR.k_unTrackedDeviceIndexInvalid;
+            AddBtn(g, "hand_left", hasL ? (handCalUseLeft ? "● 左手柄 (已选)" : "左手柄") : "左手柄 (未连)",
+                new Rectangle(42, 174, 270, 50), handCalUseLeft ? Accent : Surface, handCalUseLeft ? AccentInk : Text, !handCalActive);
+            AddBtn(g, "hand_right", hasR ? (!handCalUseLeft ? "● 右手柄 (已选)" : "右手柄") : "右手柄 (未连)",
+                new Rectangle(328, 174, 270, 50), !handCalUseLeft ? Accent : Surface, !handCalUseLeft ? AccentInk : Text, !handCalActive);
 
-            AddBtn(g, "cal_toggle", continuousEnabled ? "暂停持续校准" : "开启持续校准", new Rectangle(42, 276, 270, 64), continuousEnabled ? Color.FromArgb(28, 74, 56) : Accent, continuousEnabled ? Ok : AccentInk);
-            AddBtn(g, "cal_snap", "立即锁定重算", new Rectangle(328, 276, 270, 64), Surface, Text);
-            AddBtn(g, "cal_reset", "重置校准偏移", new Rectangle(42, 358, 556, 52), Inset, Bad);
+            // Row 2: Choose UTK Tracker
+            string refSn = (refUtkId != OpenVR.k_unTrackedDeviceIndexInvalid && utkSerials.ContainsKey(refUtkId)) ? utkSerials[refUtkId] : "未检测到 UTK";
+            FillCard(g, new Rectangle(42, 238, 556, 68), Inset, Line, 10);
+            g.DrawString("用于校准的 UTK 追踪器（共检测到 " + utkIds.Count + " 台）", FSmall, new SolidBrush(Dim), 58, 246);
+            g.DrawString(refSn, FBold, new SolidBrush(Text), 58, 272);
+            AddBtn(g, "cal_ref_next", "切换 UTK", new Rectangle(470, 250, 112, 44), Surface, Text, utkIds.Count > 1 && !handCalActive);
 
-            FillCard(g, new Rectangle(42, 430, 556, 128), Inset, Line, 10);
-            g.DrawString("当前状态", FSmall, new SolidBrush(Dim), 58, 444);
-            g.DrawString(cal.StatusText, FBold, new SolidBrush(cal.HasValidSolution ? Ok : Warn), 58, 474);
+            // Row 3: Big Primary Button for Guided Controller + UTK Calibration
+            string handBtnTxt = handCalActive
+                ? ("校准中 (" + cal.SampleCount + "/" + HandCalTargetSamples + ") · 点此取消")
+                : ("开始 " + (handCalUseLeft ? "左手柄" : "右手柄") + " + UTK 8字校准");
+            AddBtn(g, "hand_start", handBtnTxt, new Rectangle(42, 322, 556, 62),
+                handCalActive ? Color.FromArgb(88, 56, 24) : Accent, handCalActive ? Warn : AccentInk);
+
+            // Progress bar during hand calibration
+            FillCard(g, new Rectangle(42, 396, 556, 16), Inset, Line, 6);
+            int pct = handCalActive ? Math.Min(100, cal.SampleCount * 100 / HandCalTargetSamples) : (cal.HasValidSolution ? 100 : 0);
+            if (pct > 0)
+            {
+                int pw = Math.Max(14, 556 * pct / 100);
+                FillCard(g, new Rectangle(42, 396, pw, 16), handCalActive ? Warn : Ok, handCalActive ? Warn : Ok, 6);
+            }
+
+            // Row 4: Optional SpaceCalibrator Continuous Calibration (OFF by default!)
+            FillCard(g, new Rectangle(42, 430, 556, 134), Inset, Line, 10);
+            g.DrawString("可选：SpaceCalibrator 持续校准（默认关闭 · 需头显绑 UTK）", FSmall, new SolidBrush(Dim), 58, 442);
+            AddBtn(g, "cal_toggle", continuousEnabled ? "☑ 持续校准：已开启（点此关闭）" : "☐ 持续校准：已关闭（点此开启）",
+                new Rectangle(58, 472, 360, 48), continuousEnabled ? Color.FromArgb(26, 68, 52) : Surface, continuousEnabled ? Ok : Text, !handCalActive);
+            AddBtn(g, "cal_reset", "重置偏移", new Rectangle(430, 472, 152, 48), Inset, Bad);
             string ipcStr = ipc.Connected
                 ? "01spacecalibrator 驱动已连接 (v" + ipc.DriverVersion + ") · 已同步 " + appliedTrackerCount + "/" + utkIds.Count + " 台"
                 : "等待连接 01spacecalibrator 驱动…";
-            g.DrawString(ipcStr, FSmall, new SolidBrush(ipc.Connected ? Ok : Warn), 58, 518);
+            g.DrawString(ipcStr, FSmall, new SolidBrush(ipc.Connected ? Ok : Warn), 58, 530);
 
-            g.DrawString("算法特性：Horn 四元数闭式初解 + 12 自由度 LM 非线性优化 + Huber 抗离群\n" +
-                         "速度门限过滤无线延迟 + 64 关键视角多样性池 + 丢追瞬时冻结防跳变", FSmall, new SolidBrush(Dim), 44, 580);
+            // Status hint
+            string statusLine = handCalActive
+                ? ("请将 UTK 紧贴" + (handCalUseLeft ? "左" : "右") + "手柄缓慢画 8 字… 覆盖角 " + cal.MaxAngleSpanDeg.ToString("F0") + "°")
+                : cal.StatusText;
+            g.DrawString(statusLine, FNorm, new SolidBrush(handCalActive ? Warn : cal.HasValidSolution ? Ok : Dim), 44, 584);
+            g.DrawString("无需卡死固定角度：LM + Cauchy IRLS 自动联合解算贴合偏移与世界空间变换。", FSmall, new SolidBrush(Dim), 44, 622);
 
             // Right card: Live Precision Telemetry
             FillCard(g, new Rectangle(640, 110, 620, 610), Panel, Line, 14);
@@ -713,8 +817,8 @@ namespace UtkVrOverlay
 
             DrawMetricBox(g, new Rectangle(662, 184, 280, 120), "位置残差 RMS", cal.HasValidSolution ? cal.RmsPosMm.ToString("F1") + " mm" : "--", cal.RmsPosMm < 10 ? Ok : Warn);
             DrawMetricBox(g, new Rectangle(958, 184, 280, 120), "姿态残差 RMS", cal.HasValidSolution ? cal.RmsRotDeg.ToString("F2") + "°" : "--", cal.RmsRotDeg < 1.0 ? Ok : Warn);
-            DrawMetricBox(g, new Rectangle(662, 320, 280, 120), "多样性关键样本", cal.SampleCount + " / " + ContinuousCalEngine.MaxSamples, Accent);
-            DrawMetricBox(g, new Rectangle(958, 320, 280, 120), "头部覆盖角", cal.MaxAngleSpanDeg.ToString("F0") + "°", cal.MaxAngleSpanDeg >= 18 ? Ok : Warn);
+            DrawMetricBox(g, new Rectangle(662, 320, 280, 120), "多样性关键样本", cal.SampleCount + " / " + (handCalActive ? HandCalTargetSamples : ContinuousCalEngine.MaxSamples), Accent);
+            DrawMetricBox(g, new Rectangle(958, 320, 280, 120), "覆盖旋转角", cal.MaxAngleSpanDeg.ToString("F0") + "°", cal.MaxAngleSpanDeg >= 18 ? Ok : Warn);
 
             var wt = cal.WorldTransform;
             var eul = wt.R.ToEulerDeg();
@@ -723,7 +827,7 @@ namespace UtkVrOverlay
             g.DrawString(string.Format("平移 (cm):  X = {0:+0.0;-0.0}   Y = {1:+0.0;-0.0}   Z = {2:+0.0;-0.0}", wt.T.X * 100, wt.T.Y * 100, wt.T.Z * 100), FBold, new SolidBrush(Text), 680, 518);
             g.DrawString(string.Format("旋转 (°) :  Yaw = {0:+0.00;-0.00}   Pitch = {1:+0.00;-0.00}   Roll = {2:+0.00;-0.00}", eul.X, eul.Y, eul.Z), FBold, new SolidBrush(Text), 680, 562);
             var mt = cal.MountTransform;
-            g.DrawString(string.Format("头显安装偏移 (cm):  ({0:+0.0}, {1:+0.0}, {2:+0.0})", mt.T.X * 100, mt.T.Y * 100, mt.T.Z * 100), FSmall, new SolidBrush(Dim), 680, 616);
+            g.DrawString(string.Format("贴合/安装偏移 (cm):  ({0:+0.0}, {1:+0.0}, {2:+0.0})", mt.T.X * 100, mt.T.Y * 100, mt.T.Z * 100), FSmall, new SolidBrush(Dim), 680, 616);
             g.DrawString("配置自动保存至 %LOCALAPPDATA%\\UTK Hub\\space_cal_profile.json", FSmall, new SolidBrush(Dim), 680, 650);
         }
 
@@ -825,26 +929,36 @@ namespace UtkVrOverlay
             g.DrawString(val, FBigNum, new SolidBrush(valColor), rc.X + 18, rc.Y + 54);
         }
 
+        string FindHoverButtonId(PointF pt)
+        {
+            foreach (var b in buttons)
+                if (b.Enabled && b.Rect.Contains((int)pt.X, (int)pt.Y)) return b.Id;
+            return "";
+        }
+
         void PushCanvasToOverlay(CVROverlay ov)
         {
+            // Double-buffer: write into the inactive permanently-pinned buffer, then hand it to OpenVR
+            byte[] dst = useBufA ? rgbaBufA : rgbaBufB;
+            IntPtr ptr = useBufA ? pinA.AddrOfPinnedObject() : pinB.AddrOfPinnedObject();
+            useBufA = !useBufA;
+
             var data = canvas.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try
             {
                 int total = W * H * 4;
-                Marshal.Copy(data.Scan0, rgbaBuf, 0, total);
+                Marshal.Copy(data.Scan0, dst, 0, total);
                 // Convert BGRA (GDI+) -> RGBA (OpenVR SetOverlayRaw)
                 for (int i = 0; i < total; i += 4)
                 {
-                    byte b = rgbaBuf[i];
-                    rgbaBuf[i] = rgbaBuf[i + 2];
-                    rgbaBuf[i + 2] = b;
+                    byte b = dst[i];
+                    dst[i] = dst[i + 2];
+                    dst[i + 2] = b;
                 }
             }
             finally { canvas.UnlockBits(data); }
 
-            GCHandle pin = GCHandle.Alloc(rgbaBuf, GCHandleType.Pinned);
-            try { ov.SetOverlayRaw(overlayHandle, pin.AddrOfPinnedObject(), W, H, 4); }
-            finally { pin.Free(); }
+            ov.SetOverlayRaw(overlayHandle, ptr, W, H, 4);
         }
 
         static GraphicsPath RoundedPath(Rectangle r, int rad)
