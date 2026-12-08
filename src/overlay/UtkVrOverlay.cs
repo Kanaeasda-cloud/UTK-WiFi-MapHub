@@ -234,7 +234,9 @@ namespace UtkVrOverlay
         uint refUtkId = OpenVR.k_unTrackedDeviceIndexInvalid;
         string preferredRefSerial = "";
         SE3 appliedWorldTransform = SE3.Identity;
+        bool hasSavedProfile;
         bool hasAppliedTransform;
+        readonly HashSet<uint> appliedTrackerIds = new HashSet<uint>();
         double lastApplyTime;
         double lastSaveTime;
         int appliedTrackerCount;
@@ -520,13 +522,13 @@ namespace UtkVrOverlay
                     pinB = GCHandle.Alloc(rgbaBufB, GCHandleType.Pinned);
                 }
 
-                // Load saved space calibration profile if present
+                // Load saved space calibration profile as standby only (NEVER auto-overwrite active driver on open -> zero jump!)
                 SE3 savedW, savedM;
                 if (SpaceCalProfileStore.TryLoad(out preferredRefSerial, out savedW, out savedM))
                 {
                     cal.LoadProfile(savedW, savedM);
                     appliedWorldTransform = savedW;
-                    hasAppliedTransform = true;
+                    hasSavedProfile = true;
                 }
 
                 // Start background hub poller thread
@@ -553,17 +555,20 @@ namespace UtkVrOverlay
                     }
                     if (!running) break;
 
-                    // 2. Discover UTK devices periodically
+                    // 2. Discover UTK devices periodically (only apply to newly connected trackers when active)
                     if (now - lastScan > 1.5)
                     {
                         lastScan = now;
                         DiscoverDevices();
-                        if (hasAppliedTransform) ApplyTransformToAllUtks(now);
+                        if (hasAppliedTransform) ApplyTransformToAllUtks(now, false);
                     }
 
-                    // 3. Continuous Space Calibration step (~60 Hz)
-                    OpenVR.System.GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin.TrackingUniverseRawAndUncalibrated, 0f, poses);
-                    StepContinuousCalibration(poses, now);
+                    // 3. Space Calibration step (skip pose polling completely when idle to save CPU!)
+                    if (handCalActive || continuousEnabled)
+                    {
+                        OpenVR.System.GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin.TrackingUniverseRawAndUncalibrated, 0f, poses);
+                        StepContinuousCalibration(poses, now);
+                    }
 
                     // 4. Poll Overlay mouse/laser events (only mark dirty when hovered button actually changes!)
                     var ovEv = new VREvent_t();
@@ -599,7 +604,7 @@ namespace UtkVrOverlay
                         dirty = false;
                     }
 
-                    Thread.Sleep(16);
+                    Thread.Sleep((handCalActive || continuousEnabled) ? 16 : 33);
                 }
                 return 0;
             }
@@ -694,9 +699,10 @@ namespace UtkVrOverlay
                         {
                             cal.LoadProfile(solvedW, solvedM);
                             appliedWorldTransform = solvedW;
+                            hasSavedProfile = true;
                             hasAppliedTransform = true;
                             lastBatchLatencyMs = batchCal.EstimatedLatencyMs;
-                            ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0);
+                            ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0, true);
                             string sn = utkSerials.ContainsKey(capturedRefId) ? utkSerials[capturedRefId] : "";
                             SpaceCalProfileStore.Save(sn, solvedW, solvedM);
                             try { Console.Beep(1320, 120); Console.Beep(1760, 180); } catch { }
@@ -709,7 +715,7 @@ namespace UtkVrOverlay
                             {
                                 appliedWorldTransform = cal.WorldTransform;
                                 hasAppliedTransform = true;
-                                ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0);
+                                ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0, true);
                             }
                             try { Console.Beep(440, 220); } catch { }
                             Toast("校准未收敛（请贴紧手柄并加大 8 字转动幅度后重试）");
@@ -737,8 +743,9 @@ namespace UtkVrOverlay
             if (cal.Feed(hmdPose, rawTargetPose, now, force))
             {
                 appliedWorldTransform = cal.WorldTransform;
+                hasSavedProfile = true;
                 hasAppliedTransform = true;
-                ApplyTransformToAllUtks(now);
+                ApplyTransformToAllUtks(now, true);
                 if (now - lastSaveTime > 10.0 || force)
                 {
                     lastSaveTime = now;
@@ -749,14 +756,26 @@ namespace UtkVrOverlay
             }
         }
 
-        void ApplyTransformToAllUtks(double now)
+        void ApplyTransformToAllUtks(double now, bool forceAll = false)
         {
-            if (now - lastApplyTime < 0.05) return;
-            lastApplyTime = now;
-            int ok = 0;
+            if (!forceAll && now - lastApplyTime < 0.05) return;
+            if (forceAll) appliedTrackerIds.Clear();
+            bool anyToSend = false;
             foreach (uint id in utkIds)
-                if (ipc.SetDeviceTransform(id, hasAppliedTransform, appliedWorldTransform, 1.0)) ok++;
-            appliedTrackerCount = ok;
+                if (forceAll || !appliedTrackerIds.Contains(id)) { anyToSend = true; break; }
+            if (!anyToSend)
+            {
+                appliedTrackerCount = appliedTrackerIds.Count;
+                return;
+            }
+            lastApplyTime = now;
+            foreach (uint id in utkIds)
+            {
+                if (!forceAll && appliedTrackerIds.Contains(id)) continue;
+                if (ipc.SetDeviceTransform(id, hasAppliedTransform, appliedWorldTransform, 1.0))
+                    appliedTrackerIds.Add(id);
+            }
+            appliedTrackerCount = appliedTrackerIds.Count;
         }
 
         void HubPollLoop()
@@ -835,7 +854,7 @@ namespace UtkVrOverlay
                             {
                                 appliedWorldTransform = cal.WorldTransform;
                                 hasAppliedTransform = true;
-                                ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0);
+                                ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0, true);
                             }
                             Toast("已取消手柄校准");
                         }
@@ -861,6 +880,7 @@ namespace UtkVrOverlay
                                 // Critical: clear any prior SpaceCal transform on refUtkId so we capture 100% raw poses
                                 ipc.SetDeviceTransform(refUtkId, false, SE3.Identity, 1.0);
                                 hasAppliedTransform = false;
+                                appliedTrackerIds.Clear();
                                 batchCal.Start(handCalTargetSamples);
                                 handCalStartAt = clock.Elapsed.TotalSeconds + 0.30;
                                 handCalActive = true;
@@ -883,11 +903,24 @@ namespace UtkVrOverlay
                         forceSolveNext = true;
                         Toast("已请求立即重新锁定校准");
                         break;
+                    case "cal_apply_saved":
+                        if (hasSavedProfile && cal.HasValidSolution)
+                        {
+                            if (StopConflictingSpaceCalibrator()) { ipc.Disconnect(); Thread.Sleep(150); }
+                            appliedWorldTransform = cal.WorldTransform;
+                            hasAppliedTransform = true;
+                            ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0, true);
+                            Toast("已应用上次保存的空间校准偏移（共 " + appliedTrackerCount + " 台）");
+                        }
+                        else Toast("暂无已保存的校准配置");
+                        break;
                     case "cal_reset":
                         handCalActive = false;
                         continuousEnabled = false;
                         cal.Reset(false);
                         hasAppliedTransform = false;
+                        appliedTrackerIds.Clear();
+                        appliedTrackerCount = 0;
                         appliedWorldTransform = SE3.Identity;
                         foreach (uint id in utkIds) ipc.SetDeviceTransform(id, false, SE3.Identity, 1.0);
                         Toast("已重置校准并清除偏移");
@@ -1053,9 +1086,10 @@ namespace UtkVrOverlay
             // Row 4: Optional SpaceCalibrator Continuous Calibration (OFF by default!)
             FillCard(g, new Rectangle(42, 430, 556, 134), Inset, Line, 10);
             g.DrawString("可选：SpaceCalibrator 持续校准（默认关闭 · 需头显绑 UTK）", FSmall, new SolidBrush(Dim), 58, 442);
-            AddBtn(g, "cal_toggle", continuousEnabled ? "☑ 持续校准：已开启（点此关闭）" : "☐ 持续校准：已关闭（点此开启）",
-                new Rectangle(58, 472, 360, 48), continuousEnabled ? Color.FromArgb(26, 68, 52) : Surface, continuousEnabled ? Ok : Text, !handCalActive);
-            AddBtn(g, "cal_reset", "重置偏移", new Rectangle(430, 472, 152, 48), Inset, Bad);
+            AddBtn(g, "cal_toggle", continuousEnabled ? "☑ 持续校准：已开启" : "☐ 持续校准：已关闭",
+                new Rectangle(58, 472, 240, 48), continuousEnabled ? Color.FromArgb(26, 68, 52) : Surface, continuousEnabled ? Ok : Text, !handCalActive);
+            AddBtn(g, "cal_apply_saved", "应用上次校准", new Rectangle(308, 472, 146, 48), Surface, hasSavedProfile ? Accent : Dim, hasSavedProfile && !handCalActive);
+            AddBtn(g, "cal_reset", "重置偏移", new Rectangle(464, 472, 118, 48), Inset, Bad);
             string ipcStr = ipc.Connected
                 ? "01spacecalibrator 驱动已连接 (v" + ipc.DriverVersion + ") · 已同步 " + appliedTrackerCount + "/" + utkIds.Count + " 台"
                 : "等待连接 01spacecalibrator 驱动…";
