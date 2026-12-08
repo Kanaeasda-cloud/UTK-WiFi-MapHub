@@ -387,13 +387,16 @@ namespace UtkVrOverlay
             var engine = new ContinuousCalEngine();
             var sw = Stopwatch.StartNew();
             int outliers = 0;
-            for (int i = 0; i < 64; i++)
+            const double contLag = 0.025; // 25 ms Wi-Fi latency
+            for (int i = 0; i < 320; i++)
             {
-                double t = i * 0.25;
-                Quat rRef = Quat.Exp(new Vec3(0.45 * Math.Sin(i * 0.41), 1.3 * Math.Sin(i * 0.27), 0.30 * Math.Cos(i * 0.53)));
-                Vec3 pRef = new Vec3(0.55 * Math.Cos(i * 0.31), 1.45 + 0.18 * Math.Sin(i * 0.47), 0.45 * Math.Sin(i * 0.23));
-                SE3 refPose = new SE3(rRef, pRef);
-                SE3 tgtPose = trueWorldInv * refPose * trueMount;
+                double t = i * 0.05; // 20 Hz head movement
+                Func<double, SE3> hmdAt = (tt) => new SE3(
+                    Quat.Exp(new Vec3(0.45 * Math.Sin(tt * 0.9), 1.3 * Math.Sin(tt * 0.65), 0.30 * Math.Cos(tt * 1.1))),
+                    new Vec3(0.55 * Math.Cos(tt * 0.7), 1.45 + 0.18 * Math.Sin(tt * 0.95), 0.45 * Math.Sin(tt * 0.55))
+                );
+                SE3 refPose = hmdAt(t);
+                SE3 tgtPose = trueWorldInv * hmdAt(t - contLag) * trueMount;
 
                 // Add realistic 1.5 mm / 0.15 deg Gaussian-like noise, plus 15% severe 25 cm / 15 deg outliers
                 bool isOutlier = (i % 7 == 3);
@@ -403,13 +406,13 @@ namespace UtkVrOverlay
                 Vec3 dp = new Vec3((rng.NextDouble() - 0.5) * 2 * posSigma, (rng.NextDouble() - 0.5) * 2 * posSigma, (rng.NextDouble() - 0.5) * 2 * posSigma);
                 Vec3 dr = new Vec3((rng.NextDouble() - 0.5) * 2 * rotSigma, (rng.NextDouble() - 0.5) * 2 * rotSigma, (rng.NextDouble() - 0.5) * 2 * rotSigma);
                 SE3 noisyTgt = new SE3(Quat.Exp(dr) * tgtPose.R, tgtPose.T + dp);
-                engine.Feed(refPose, noisyTgt, t, i == 63);
+                engine.Feed(refPose, noisyTgt, t, i == 319);
             }
             sw.Stop();
             double errPosMm = (engine.WorldTransform.T - trueWorld.T).Norm() * 1000.0;
             double errRotDeg = Quat.AngleDeg(engine.WorldTransform.R, trueWorld.R);
             double errMountMm = (engine.MountTransform.T - trueMount.T).Norm() * 1000.0;
-            Console.WriteLine("Samples: " + engine.SampleCount + " (with " + outliers + " severe 25cm outliers)");
+            Console.WriteLine("Samples: " + engine.SampleCount + " / " + ContinuousCalEngine.MaxSamples + " (inliers=" + engine.InlierCount + ", with " + outliers + " severe 25cm outliers, est lag=" + engine.EstimatedLatencyMs.ToString("F1") + "ms)");
             Console.WriteLine("World Pos Error : " + errPosMm.ToString("F2") + " mm");
             Console.WriteLine("World Rot Error : " + errRotDeg.ToString("F3") + " deg");
             Console.WriteLine("Mount Pos Error : " + errMountMm.ToString("F2") + " mm");
@@ -1113,7 +1116,8 @@ namespace UtkVrOverlay
             DrawMetricBox(g, new Rectangle(662, 184, 280, 120), "位置残差 RMS", cal.HasValidSolution ? dispRmsP.ToString("F1") + " mm" : "--", dispRmsP < 10 ? Ok : Warn);
             DrawMetricBox(g, new Rectangle(958, 184, 280, 120), "姿态残差 RMS", cal.HasValidSolution ? dispRmsR.ToString("F2") + "°" : "--", dispRmsR < 1.0 ? Ok : Warn);
             DrawMetricBox(g, new Rectangle(662, 320, 280, 120), "采集样本进度", handCalActive ? (batchCal.CollectedCount + " / " + handCalTargetSamples) : (batchCal.InlierCount > 0 ? (batchCal.InlierCount + " 内点") : (cal.SampleCount + " / " + ContinuousCalEngine.MaxSamples)), Accent);
-            DrawMetricBox(g, new Rectangle(958, 320, 280, 120), "Wi-Fi 延迟补偿", lastBatchLatencyMs != 0 ? (lastBatchLatencyMs.ToString("+0;-0") + " ms") : (batchCal.MaxAngleSpanDeg.ToString("F0") + "°"), Ok);
+            double dispLagMs = continuousEnabled && cal.EstimatedLatencyMs != 0 ? cal.EstimatedLatencyMs : lastBatchLatencyMs;
+            DrawMetricBox(g, new Rectangle(958, 320, 280, 120), "Wi-Fi 延迟补偿", dispLagMs != 0 ? (dispLagMs.ToString("+0;-0") + " ms") : (batchCal.MaxAngleSpanDeg.ToString("F0") + "°"), Ok);
 
             var wt = cal.WorldTransform;
             var eul = wt.R.ToEulerDeg();
