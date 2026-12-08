@@ -794,6 +794,17 @@ namespace UtkVrOverlay
             dirty = true;
         }
 
+        static bool StopConflictingSpaceCalibrator()
+        {
+            var procs = Process.GetProcessesByName("SpaceCalibrator");
+            if (procs.Length == 0) return false;
+            foreach (var p in procs)
+            {
+                try { p.Kill(); p.WaitForExit(1500); } catch { }
+            }
+            return true;
+        }
+
         void HandleClick(float x, float y)
         {
             foreach (var b in buttons)
@@ -842,22 +853,31 @@ namespace UtkVrOverlay
                             else
                             {
                                 continuousEnabled = false;
+                                if (StopConflictingSpaceCalibrator())
+                                {
+                                    ipc.Disconnect();
+                                    Thread.Sleep(150);
+                                }
                                 // Critical: clear any prior SpaceCal transform on refUtkId so we capture 100% raw poses
                                 ipc.SetDeviceTransform(refUtkId, false, SE3.Identity, 1.0);
                                 hasAppliedTransform = false;
                                 batchCal.Start(handCalTargetSamples);
-                                handCalStartAt = clock.Elapsed.TotalSeconds + 0.25;
+                                handCalStartAt = clock.Elapsed.TotalSeconds + 0.30;
                                 handCalActive = true;
                                 try { Console.Beep(880, 100); } catch { }
-                                Toast("请把 UTK 紧贴" + (handCalUseLeft ? "左" : "右") + "手柄缓慢画 8 字（目标 " + handCalTargetSamples + " 点）…");
+                                Toast("已接管驱动，请把 UTK 紧贴" + (handCalUseLeft ? "左" : "右") + "手柄缓慢画 8 字（目标 " + handCalTargetSamples + " 点）…");
                             }
                         }
                         break;
                     case "cal_toggle":
                         if (handCalActive) handCalActive = false;
                         continuousEnabled = !continuousEnabled;
-                        if (continuousEnabled) cal.Reset(true);
-                        Toast(continuousEnabled ? "已开启持续校准（头显绑定 UTK）" : "已关闭持续校准（保持当前校准偏移）");
+                        if (continuousEnabled)
+                        {
+                            if (StopConflictingSpaceCalibrator()) { ipc.Disconnect(); Thread.Sleep(150); }
+                            cal.Reset(true);
+                        }
+                        Toast(continuousEnabled ? "已接管驱动并开启持续校准（头显绑定 UTK）" : "已关闭持续校准（保持当前校准偏移）");
                         break;
                     case "cal_snap":
                         forceSolveNext = true;
