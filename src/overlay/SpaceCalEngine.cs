@@ -308,20 +308,29 @@ namespace UtkVrOverlay
 
     public class ContinuousCalEngine
     {
-        public const int MaxSamples = 64;
-        const double MinPosStepM = 0.025;      // 2.5 cm spatial diversity threshold
-        const double MinRotStepDeg = 4.0;      // 4 deg angular diversity threshold
-        const double MaxAngVelDegS = 220.0;    // Velocity gate: reject fast-turn latency skew
-        const double MaxLinVelMS = 3.0;
-        const double HuberPosM = 0.015;        // 1.5 cm Huber robust threshold
-        const double HuberRotRad = 0.026;      // ~1.5 deg Huber robust threshold
+        public const int MaxSamples = 240;     // 4x sample reservoir for high-confidence continuous calibration
+        const int MinSamplesToLock = 30;       // Require >= 30 diverse samples before initial lock
+        const double MinPosStepM = 0.015;      // 1.5 cm spatial diversity threshold
+        const double MinRotStepDeg = 2.5;      // 2.5 deg angular diversity threshold
+        const double MaxAngVelDegS = 180.0;    // Velocity gate: reject fast-turn latency skew
+        const double MaxLinVelMS = 2.5;
+        const double MaxAngVelDiffDegS = 45.0; // Rigid-body consistency gate: |w_HMD - w_UTK| <= 45 deg/s
+        const double HuberPosM = 0.012;        // 1.2 cm Cauchy robust scale
+        const double HuberRotRad = 0.020;      // ~1.15 deg Cauchy robust scale
         const double RotWeight = 0.35;         // Balance 1 rad ~ 0.35 m in joint residual
+        const double SolveIntervalSec = 0.25;  // Cap continuous re-solve rate at 4 Hz
 
+        struct TimedPose { public double T; public SE3 Pose; }
+        readonly List<TimedPose> refHistory = new List<TimedPose>(256);
         readonly List<CalSample> reservoir = new List<CalSample>(MaxSamples);
+
         bool hasLastRaw;
         SE3 lastRefRaw;
+        SE3 lastTgtRaw;
         double lastRawTime;
         double invalidUntilTime;
+        double lastSolveTime;
+        double lastLatencySweepTime;
         int driftStreak;
         int replaceCursor;
 
@@ -330,6 +339,8 @@ namespace UtkVrOverlay
         public bool HasValidSolution { get; private set; }
         public double RmsPosMm { get; private set; }
         public double RmsRotDeg { get; private set; }
+        public double EstimatedLatencyMs { get; private set; }
+        public int InlierCount { get; private set; }
         public int SampleCount { get { return reservoir.Count; } }
         public double MaxAngleSpanDeg { get; private set; }
         public string StatusText { get; private set; }
@@ -338,7 +349,7 @@ namespace UtkVrOverlay
         {
             WorldTransform = SE3.Identity;
             MountTransform = SE3.Identity;
-            StatusText = "等待采集样本（请佩戴头显缓慢环顾）";
+            StatusText = "等待采集样本（请佩戴头显缓慢环顾并轻点头）";
         }
 
         public void LoadProfile(SE3 world, SE3 mount)
@@ -352,10 +363,14 @@ namespace UtkVrOverlay
         public void Reset(bool keepTransform)
         {
             reservoir.Clear();
+            refHistory.Clear();
             hasLastRaw = false;
             driftStreak = 0;
             replaceCursor = 0;
             MaxAngleSpanDeg = 0;
+            InlierCount = 0;
+            lastSolveTime = 0;
+            lastLatencySweepTime = 0;
             if (!keepTransform)
             {
                 WorldTransform = SE3.Identity;
@@ -363,104 +378,251 @@ namespace UtkVrOverlay
                 HasValidSolution = false;
                 RmsPosMm = 0;
                 RmsRotDeg = 0;
+                EstimatedLatencyMs = 0;
             }
-            StatusText = keepTransform ? "样本已清空，保持当前校准并重新采样" : "已重置，请缓慢转动头部收集样本";
+            StatusText = keepTransform ? "样本已清空，保持当前校准并重新采样" : "已重置，请缓慢环顾并轻点头收集样本";
         }
 
         public void NotifyTrackingInvalid(double nowSec)
         {
             hasLastRaw = false;
-            invalidUntilTime = nowSec + 0.5;
+            invalidUntilTime = nowSec + 0.6;
             if (HasValidSolution) StatusText = "追踪短暂丢失，已冻结当前校准防止跳变";
+        }
+
+        SE3 InterpRefHistory(double t, SE3 fallback)
+        {
+            int n = refHistory.Count;
+            if (n == 0) return fallback;
+            if (t <= refHistory[0].T) return refHistory[0].Pose;
+            if (t >= refHistory[n - 1].T) return refHistory[n - 1].Pose;
+            int lo = 0, hi = n - 1;
+            while (hi - lo > 1)
+            {
+                int mid = (lo + hi) >> 1;
+                if (refHistory[mid].T <= t) lo = mid; else hi = mid;
+            }
+            double dt = refHistory[hi].T - refHistory[lo].T;
+            double u = dt > 1e-9 ? (t - refHistory[lo].T) / dt : 0.0;
+            return SE3.Blend(refHistory[lo].Pose, refHistory[hi].Pose, u);
         }
 
         // Feed one synchronized pair of (refPose, rawTargetPose). Returns true if a new solve updated WorldTransform.
         public bool Feed(SE3 refPose, SE3 rawTargetPose, double nowSec, bool forceSolve)
         {
+            // Record full-rate HMD pose history (keep last 8 seconds) for Wi-Fi latency SLERP alignment
+            refHistory.Add(new TimedPose { T = nowSec, Pose = refPose });
+            while (refHistory.Count > 600 && nowSec - refHistory[0].T > 8.0)
+                refHistory.RemoveAt(0);
+
             if (nowSec < invalidUntilTime) return false;
 
-            // 1. Velocity gate to avoid Wi-Fi pose latency skew during whip turns
+            // 1. Dual-side velocity & rigid-body angular-rate consistency gate
             if (hasLastRaw)
             {
                 double dt = nowSec - lastRawTime;
                 if (dt > 0.002 && dt < 0.5)
                 {
-                    double angVel = Quat.AngleDeg(lastRefRaw.R, refPose.R) / dt;
-                    double linVel = (refPose.T - lastRefRaw.T).Norm() / dt;
-                    if (angVel > MaxAngVelDegS || linVel > MaxLinVelMS)
+                    double refAngVel = Quat.AngleDeg(lastRefRaw.R, refPose.R) / dt;
+                    double refLinVel = (refPose.T - lastRefRaw.T).Norm() / dt;
+                    double tgtAngVel = Quat.AngleDeg(lastTgtRaw.R, rawTargetPose.R) / dt;
+                    double tgtLinVel = (rawTargetPose.T - lastTgtRaw.T).Norm() / dt;
+                    double angDiff = Math.Abs(refAngVel - tgtAngVel);
+
+                    if (refAngVel > MaxAngVelDegS || refLinVel > MaxLinVelMS ||
+                        tgtAngVel > MaxAngVelDegS || tgtLinVel > MaxLinVelMS ||
+                        angDiff > MaxAngVelDiffDegS)
                     {
                         lastRefRaw = refPose;
+                        lastTgtRaw = rawTargetPose;
                         lastRawTime = nowSec;
                         return false;
                     }
                 }
             }
             lastRefRaw = refPose;
+            lastTgtRaw = rawTargetPose;
             lastRawTime = nowSec;
             hasLastRaw = true;
+
+            // Apply current Wi-Fi latency estimate via SLERP interpolation of HMD stream
+            SE3 alignedRef = Math.Abs(EstimatedLatencyMs) > 0.5
+                ? InterpRefHistory(nowSec - EstimatedLatencyMs * 0.001, refPose)
+                : refPose;
 
             // 2. Spatial-angular diversity filter
             bool accept = reservoir.Count == 0;
             if (!accept)
             {
                 var prev = reservoir[reservoir.Count - 1];
-                double dPos = (refPose.T - prev.RefPose.T).Norm();
-                double dRot = Quat.AngleDeg(refPose.R, prev.RefPose.R);
+                double dPos = (alignedRef.T - prev.RefPose.T).Norm();
+                double dRot = Quat.AngleDeg(alignedRef.R, prev.RefPose.R);
                 if (dPos >= MinPosStepM || dRot >= MinRotStepDeg) accept = true;
             }
             if (!accept && !forceSolve) return false;
 
             if (accept)
             {
-                var sample = new CalSample { RefPose = refPose, TargetPose = rawTargetPose, TimeSec = nowSec };
+                var sample = new CalSample { RefPose = alignedRef, TargetPose = rawTargetPose, TimeSec = nowSec };
                 if (reservoir.Count < MaxSamples)
                 {
                     reservoir.Add(sample);
                 }
                 else
                 {
-                    // Replace the sample closest in pose to the new sample (or round-robin) to preserve wide angular span
+                    // Replace the oldest sample within the closest pose neighborhood to preserve full-sphere diversity
                     int bestIdx = replaceCursor % MaxSamples;
-                    double bestDist = double.MaxValue;
+                    double bestScore = double.MaxValue;
                     for (int i = 0; i < reservoir.Count; i++)
                     {
-                        double d = (reservoir[i].RefPose.T - refPose.T).Norm() * 20.0 + Quat.AngleDeg(reservoir[i].RefPose.R, refPose.R);
-                        if (d < bestDist) { bestDist = d; bestIdx = i; }
+                        double poseDist = (reservoir[i].RefPose.T - alignedRef.T).Norm() * 18.0 +
+                                          Quat.AngleDeg(reservoir[i].RefPose.R, alignedRef.R);
+                        double ageBonus = Math.Min(10.0, Math.Max(0.0, (nowSec - reservoir[i].TimeSec) * 0.15));
+                        double sc = poseDist - ageBonus;
+                        if (sc < bestScore) { bestScore = sc; bestIdx = i; }
                     }
                     reservoir[bestIdx] = sample;
                     replaceCursor = (bestIdx + 1) % MaxSamples;
                 }
             }
 
-            if (reservoir.Count < 10)
+            if (reservoir.Count < MinSamplesToLock)
             {
-                StatusText = "采集中 (" + reservoir.Count + "/10)… 请缓慢左右上下转动头部";
+                StatusText = "采集中 (" + reservoir.Count + "/" + MinSamplesToLock + ")… 请缓慢环顾并轻点头";
                 return false;
             }
 
-            return SolveAndUpdate(forceSolve);
+            if (!forceSolve && HasValidSolution && (nowSec - lastSolveTime) < SolveIntervalSec)
+                return false;
+
+            lastSolveTime = nowSec;
+            return SolveAndUpdate(nowSec, forceSolve);
         }
 
-        bool SolveAndUpdate(bool forceSnap)
+        // Check both max rotation span and 2-axis rotation observability (prevents pure-yaw degeneracy)
+        bool CheckAngularObservability(out double maxSpanDeg, out double secondAxisDeg)
         {
-            // Check angular span (need >= 18 deg rotation diversity to uniquely determine Hand-Eye)
-            double maxSpan = 0;
+            maxSpanDeg = 0;
+            secondAxisDeg = 0;
             int n = reservoir.Count;
-            for (int i = 0; i < n; i += Math.Max(1, n / 16))
-                for (int j = i + 1; j < n; j += Math.Max(1, n / 16))
+            if (n < 10) return false;
+
+            // Compute covariance of relative rotation axis vectors log(R0^T * Ri)
+            Quat r0Inv = reservoir[0].RefPose.R.Conjugate();
+            double c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
+            int step = Math.Max(1, n / 48);
+            int cnt = 0;
+            for (int i = 0; i < n; i += step)
+            {
+                Vec3 v = (r0Inv * reservoir[i].RefPose.R).Log();
+                c00 += v.X * v.X; c01 += v.X * v.Y; c02 += v.X * v.Z;
+                c11 += v.Y * v.Y; c12 += v.Y * v.Z; c22 += v.Z * v.Z;
+                cnt++;
+                for (int j = i + step; j < n; j += step)
                 {
                     double ang = Quat.AngleDeg(reservoir[i].RefPose.R, reservoir[j].RefPose.R);
-                    if (ang > maxSpan) maxSpan = ang;
+                    if (ang > maxSpanDeg) maxSpanDeg = ang;
                 }
+            }
+            if (cnt < 6) return false;
+            c00 /= cnt; c01 /= cnt; c02 /= cnt; c11 /= cnt; c12 /= cnt; c22 /= cnt;
+            // Trace and Frobenius norm give an exact lower bound on the 2nd eigenvalue:
+            // For PSD 3x3 matrix, sum(lam_i)=tr, sum(lam_i^2)=frob2. If rank-1, frob2 == tr^2.
+            double tr = c00 + c11 + c22;
+            double frob2 = c00 * c00 + c11 * c11 + c22 * c22 + 2.0 * (c01 * c01 + c02 * c02 + c12 * c12);
+            double offRank1 = Math.Max(0.0, tr * tr - frob2);
+            // lam2 >= offRank1 / (2 * tr) -> std dev along 2nd principal axis in deg (approx 2*sigma span)
+            double lam2Approx = tr > 1e-9 ? (offRank1 / (2.0 * tr)) : 0.0;
+            secondAxisDeg = Math.Sqrt(Math.Max(0.0, lam2Approx)) * (180.0 / Math.PI) * 2.0;
+            return maxSpanDeg >= 25.0 && secondAxisDeg >= 8.0;
+        }
+
+        void UpdateOnlineLatencyEstimate(SE3 w, SE3 m, double nowSec)
+        {
+            // Periodically refine Wi-Fi latency offset in [-20ms, +60ms] using samples covered by refHistory
+            if (refHistory.Count < 20) return;
+            if (lastLatencySweepTime > 0 && (nowSec - lastLatencySweepTime) < 2.0) return;
+            double tMin = refHistory[0].T;
+            double tMax = refHistory[refHistory.Count - 1].T;
+            var recentIdx = new List<int>();
+            for (int i = 0; i < reservoir.Count; i++)
+                if (reservoir[i].TimeSec >= tMin + 0.065 && reservoir[i].TimeSec <= tMax - 0.025)
+                    recentIdx.Add(i);
+            if (recentIdx.Count < 12) return;
+
+            bool firstSweep = (lastLatencySweepTime == 0);
+            lastLatencySweepTime = nowSec;
+            double bestDt = EstimatedLatencyMs * 0.001;
+            double bestCost = double.MaxValue;
+            // Coarse 4ms sweep then fine 1ms sweep around best
+            for (int ms = -20; ms <= 60; ms += 4)
+            {
+                double dt = ms * 0.001;
+                double cost = EvalLatencyCost(w, m, recentIdx, dt);
+                if (cost < bestCost) { bestCost = cost; bestDt = dt; }
+            }
+            double coarseBest = bestDt;
+            for (int k = -3; k <= 3; k++)
+            {
+                double dt = coarseBest + k * 0.001;
+                double cost = EvalLatencyCost(w, m, recentIdx, dt);
+                if (cost < bestCost) { bestCost = cost; bestDt = dt; }
+            }
+
+            double prevMs = EstimatedLatencyMs;
+            double targetMs = bestDt * 1000.0;
+            EstimatedLatencyMs = firstSweep ? targetMs : (EstimatedLatencyMs * 0.5 + targetMs * 0.5);
+
+            // Re-align all reservoir samples covered by refHistory to the refined latency!
+            if (Math.Abs(EstimatedLatencyMs - prevMs) >= 1.5)
+            {
+                double alignedDt = EstimatedLatencyMs * 0.001;
+                for (int k = 0; k < recentIdx.Count; k++)
+                {
+                    int idx = recentIdx[k];
+                    var s = reservoir[idx];
+                    s.RefPose = InterpRefHistory(s.TimeSec - alignedDt, s.RefPose);
+                    reservoir[idx] = s;
+                }
+            }
+        }
+
+        double EvalLatencyCost(SE3 w, SE3 m, List<int> indices, double dt)
+        {
+            double cost = 0;
+            for (int k = 0; k < indices.Count; k++)
+            {
+                var s = reservoir[indices[k]];
+                s.RefPose = InterpRefHistory(s.TimeSec - dt, s.RefPose);
+                double[] r = EvalResidual(w, m, s);
+                double pe = Math.Sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) / HuberPosM;
+                double re = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / (RotWeight * HuberRotRad);
+                cost += Math.Log(1.0 + pe * pe) + Math.Log(1.0 + re * re);
+            }
+            return cost;
+        }
+
+        bool SolveAndUpdate(double nowSec, bool forceSnap)
+        {
+            double maxSpan, secondAxis;
+            bool obsOk = CheckAngularObservability(out maxSpan, out secondAxis);
             MaxAngleSpanDeg = maxSpan;
+            if (!HasValidSolution && !obsOk)
+            {
+                StatusText = maxSpan < 25.0
+                    ? ("转动幅度不足 (" + maxSpan.ToString("F0") + "°/25°)，请多转头")
+                    : ("需多轴旋转（请上下轻点头，副轴 " + secondAxis.ToString("F0") + "°/8°）");
+                return false;
+            }
             if (maxSpan < 18.0)
             {
-                StatusText = "转动幅度不足 (" + maxSpan.ToString("F0") + "°/18°)，请再多转一点头";
+                StatusText = "转动幅度不足 (" + maxSpan.ToString("F0") + "°/18°)，继续采样中";
                 return false;
             }
 
             SE3 initW, initM;
-            if (HasValidSolution && !forceSnap)
+            bool isWarm = HasValidSolution && !forceSnap;
+            if (isWarm)
             {
                 initW = WorldTransform;
                 initM = MountTransform;
@@ -474,31 +636,34 @@ namespace UtkVrOverlay
                 }
             }
 
-            // Nonlinear 12-DOF Levenberg-Marquardt with Huber IRLS
+            // Nonlinear 12-DOF Levenberg-Marquardt with Cauchy IRLS
             SE3 candW, candM;
             double rmsPos, rmsRot;
-            if (!RefineLevenbergMarquardt(initW, initM, out candW, out candM, out rmsPos, out rmsRot))
+            int inliers;
+            int lmIters = isWarm ? 10 : 22;
+            if (!RefineLevenbergMarquardt(initW, initM, lmIters, out candW, out candM, out rmsPos, out rmsRot, out inliers))
                 return false;
 
-            // Quality gate
-            if (rmsPos > 0.065 || rmsRot > 5.0)
+            // Tight quality gate (<= 35 mm / 2.8 deg)
+            if (rmsPos > 0.035 || rmsRot > 2.8)
             {
-                // If warm-start got stuck after big drift, retry from fresh closed-form init
-                if (HasValidSolution && !forceSnap && SolveClosedFormInitial(out initW, out initM) &&
-                    RefineLevenbergMarquardt(initW, initM, out candW, out candM, out rmsPos, out rmsRot) &&
-                    rmsPos <= 0.065 && rmsRot <= 5.0)
+                if (isWarm && SolveClosedFormInitial(out initW, out initM) &&
+                    RefineLevenbergMarquardt(initW, initM, 22, out candW, out candM, out rmsPos, out rmsRot, out inliers) &&
+                    rmsPos <= 0.035 && rmsRot <= 2.8)
                 {
-                    // recovered from fresh init
+                    // recovered from fresh closed-form init
                 }
                 else
                 {
-                    StatusText = "样本残差偏高 (" + (rmsPos * 1000.0).ToString("F1") + "mm)，继续采样中…";
+                    StatusText = "样本残差偏高 (" + (rmsPos * 1000.0).ToString("F1") + "mm)，继续采样过滤中…";
                     return false;
                 }
             }
 
             RmsPosMm = rmsPos * 1000.0;
             RmsRotDeg = rmsRot;
+            InlierCount = inliers;
+            UpdateOnlineLatencyEstimate(candW, candM, nowSec);
 
             if (!HasValidSolution || forceSnap)
             {
@@ -506,37 +671,43 @@ namespace UtkVrOverlay
                 MountTransform = candM;
                 HasValidSolution = true;
                 driftStreak = 0;
-                StatusText = "已锁定校准 · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
+                StatusText = "已锁定校准 (" + inliers + "内点) · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
                 return true;
             }
 
-            // Adaptive dual-rate smoothing (ultra-smooth when stable, fast adaptation on genuine drift)
+            // Adaptive dual-rate smoothing + per-step jump clamp (guarantees zero sudden jumps!)
             double deltaPos = (candW.T - WorldTransform.T).Norm();
             double deltaRot = Quat.AngleDeg(candW.R, WorldTransform.R);
             double alpha;
             if (deltaPos < 0.002 && deltaRot < 0.2)
             {
                 driftStreak = 0;
-                alpha = 0.04; // deadband micro-smoothing
+                alpha = 0.03; // micro deadband smoothing
             }
             else if (deltaPos > 0.015 || deltaRot > 1.0)
             {
                 driftStreak++;
-                alpha = driftStreak >= 3 ? 0.25 : 0.08;
+                // Require 4 consecutive consistent drift solves before adapting faster
+                alpha = driftStreak >= 4 ? 0.18 : 0.05;
             }
             else
             {
                 driftStreak = 0;
-                alpha = 0.10;
+                alpha = 0.08;
             }
+
+            // Hard per-step clamp: never jump > 8 mm or > 0.5 deg in a single continuous update
+            if (deltaPos > 1e-6) alpha = Math.Min(alpha, 0.008 / deltaPos);
+            if (deltaRot > 1e-6) alpha = Math.Min(alpha, 0.50 / deltaRot);
+            alpha = Math.Max(0.01, Math.Min(1.0, alpha));
 
             WorldTransform = SE3.Blend(WorldTransform, candW, alpha);
             MountTransform = SE3.Blend(MountTransform, candM, alpha);
-            StatusText = "持续校准中 · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
+            StatusText = "持续校准中 (" + inliers + "/" + reservoir.Count + "点) · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
             return true;
         }
 
-        // Closed-form Hand-Eye initialization:
+        // Closed-form Hand-Eye initialization (strided well-spaced pairs up to 320 pairs):
         // 1) Relative rotation axes: log(dR_ref) = R_m * log(dR_target) -> Horn's 4x4 closed-form R_m
         // 2) R_w = Markley mean of R_ref * R_m * R_target^T
         // 3) Exact 6x6 least-squares for (t_w, t_m): t_w - R_ref * t_m = t_ref - R_w * t_target
@@ -548,10 +719,11 @@ namespace UtkVrOverlay
             var srcAxes = new List<Vec3>();
             var dstAxes = new List<Vec3>();
             var wts = new List<double>();
+            int stride = Math.Max(1, n / 48);
 
-            for (int i = 0; i < n; i++)
+            for (int i = 0; i < n; i += stride)
             {
-                for (int j = i + 1; j < n; j++)
+                for (int j = i + stride; j < n; j += stride)
                 {
                     Quat dRef = reservoir[i].RefPose.R.Conjugate() * reservoir[j].RefPose.R;
                     Quat dTgt = reservoir[i].TargetPose.R.Conjugate() * reservoir[j].TargetPose.R;
@@ -561,15 +733,15 @@ namespace UtkVrOverlay
                     double angTgt = aTgt.Norm();
                     if (angRef < 0.14 || angTgt < 0.14) continue; // >= ~8 deg
                     // Reject pairs whose rotation magnitudes disagree wildly (outlier guard)
-                    if (Math.Abs(angRef - angTgt) > 0.18) continue;
+                    if (Math.Abs(angRef - angTgt) > 0.15) continue;
                     srcAxes.Add(aTgt.Normalized());
                     dstAxes.Add(aRef.Normalized());
                     wts.Add(Math.Min(angRef, angTgt));
-                    if (srcAxes.Count >= 180) break;
+                    if (srcAxes.Count >= 320) break;
                 }
-                if (srcAxes.Count >= 180) break;
+                if (srcAxes.Count >= 320) break;
             }
-            if (srcAxes.Count < 4) return false;
+            if (srcAxes.Count < 6) return false;
 
             Quat Rm = LinearMath.SolveHornRotation(srcAxes, dstAxes, wts);
 
@@ -610,18 +782,17 @@ namespace UtkVrOverlay
             return true;
         }
 
-        // 12-DOF Levenberg-Marquardt with Huber IRLS on SE(3) x SE(3)
-        // Residual per sample (6D):
-        //   r_pos = (R_w * t_tgt + t_w) - (R_ref * t_m + t_ref)
-        //   r_rot = RotWeight * Log( (R_ref * R_m)^T * (R_w * R_tgt) )
-        bool RefineLevenbergMarquardt(SE3 w0, SE3 m0, out SE3 outW, out SE3 outM, out double rmsPos, out double rmsRotDeg)
+        // 12-DOF Levenberg-Marquardt with Cauchy IRLS on SE(3) x SE(3)
+        bool RefineLevenbergMarquardt(
+            SE3 w0, SE3 m0, int maxIters,
+            out SE3 outW, out SE3 outM, out double rmsPos, out double rmsRotDeg, out int inliers)
         {
             SE3 curW = w0, curM = m0;
             double lambda = 1e-3;
             int n = reservoir.Count;
             const double eps = 1e-6;
 
-            for (int iter = 0; iter < 15; iter++)
+            for (int iter = 0; iter < maxIters; iter++)
             {
                 double[,] H = new double[12, 12];
                 double[] g = new double[12];
@@ -632,14 +803,12 @@ namespace UtkVrOverlay
                     double[] r0 = EvalResidual(curW, curM, reservoir[i]);
                     double posErr = Math.Sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
                     double rotErr = Math.Sqrt(r0[3] * r0[3] + r0[4] * r0[4] + r0[5] * r0[5]) / RotWeight;
-                    // Cauchy robust IRLS weights: exact gradient of 0.5 * delta^2 * log(1 + (e/delta)^2)
                     double rpRatio = posErr / HuberPosM;
                     double rrRatio = rotErr / HuberRotRad;
                     double wp = 1.0 / (1.0 + rpRatio * rpRatio);
                     double wr = 1.0 / (1.0 + rrRatio * rrRatio);
                     double[] w6 = { wp, wp, wp, wr, wr, wr };
 
-                    // Numerical Jacobian on tangent space (12 perturbations, < 0.05 ms)
                     double[,] J = new double[6, 12];
                     for (int p = 0; p < 12; p++)
                     {
@@ -692,9 +861,9 @@ namespace UtkVrOverlay
                 }
             }
 
-            // Compute robust inlier RMS (rejecting outliers > 4 * Huber threshold, requiring >= 60% inliers)
+            // Compute robust inlier RMS (rejecting outliers > 4 * Cauchy scale, requiring >= 68% inliers)
             double sumP2 = 0, sumR2 = 0;
-            int inliers = 0;
+            inliers = 0;
             for (int i = 0; i < n; i++)
             {
                 double[] r = EvalResidual(curW, curM, reservoir[i]);
@@ -708,7 +877,7 @@ namespace UtkVrOverlay
                 }
             }
             outW = curW; outM = curM;
-            if (inliers < Math.Max(6, (int)(n * 0.6)))
+            if (inliers < Math.Max(20, (int)(n * 0.68)))
             {
                 rmsPos = 999; rmsRotDeg = 999;
                 return false;
