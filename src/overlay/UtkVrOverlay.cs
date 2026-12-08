@@ -103,6 +103,7 @@ namespace UtkVrOverlay
         static readonly Font FBigNum = new Font("Consolas", 22f, FontStyle.Bold);
 
         readonly ContinuousCalEngine cal = new ContinuousCalEngine();
+        readonly BatchHandCalibrator batchCal = new BatchHandCalibrator(250);
         readonly SpaceCalIpcClient ipc = new SpaceCalIpcClient();
         readonly List<UiBtn> buttons = new List<UiBtn>();
         readonly Stopwatch clock = Stopwatch.StartNew();
@@ -112,8 +113,11 @@ namespace UtkVrOverlay
         int activeTab = 0; // 0=空间校准, 1=无线图枢, 2=房间扫描
         bool continuousEnabled = false; // 持续校准默认关闭
         bool handCalActive = false;     // 手柄 + UTK 一次校准流程进行中
+        bool handCalSolving = false;    // 批量全局求解中
+        double handCalStartAt = 0;      // 清零旧偏移后等待 0.2s 再采样
         bool handCalUseLeft = false;    // false=右手柄, true=左手柄
-        const int HandCalTargetSamples = 50;
+        int handCalTargetSamples = 250; // 150(快) / 250(标准) / 450(超高精度)
+        double lastBatchLatencyMs = 0;
         bool fusionEnabled = true;      // 地图融合默认勾选
         bool autoLaunchEnabled = true;
         bool forceSolveNext;
@@ -306,8 +310,43 @@ namespace UtkVrOverlay
             Console.WriteLine("Solver RMS      : " + engine.RmsPosMm.ToString("F2") + " mm / " + engine.RmsRotDeg.ToString("F3") + " deg");
             Console.WriteLine("Total Wall Time : " + sw.ElapsedMilliseconds + " ms");
             bool ok = engine.HasValidSolution && errPosMm < 5.0 && errRotDeg < 0.35;
-            Console.WriteLine("SELF_TEST: " + (ok ? "PASS" : "FAIL"));
-            return ok ? 0 : 1;
+            Console.WriteLine("SELF_TEST (Continuous): " + (ok ? "PASS" : "FAIL"));
+
+            // Test 2: BatchHandCalibrator with 250 samples + 35 ms Wi-Fi latency + 15% 25 cm outliers
+            var batch = new BatchHandCalibrator(250);
+            var sw2 = Stopwatch.StartNew();
+            const double trueLatency = 0.035; // 35 ms UTK Wi-Fi lag
+            for (int f = 0; f < 600; f++)
+            {
+                double t = f * (1.0 / 60.0);
+                Func<double, SE3> refAt = (tt) => new SE3(
+                    Quat.Exp(new Vec3(0.55 * Math.Sin(tt * 1.4), 1.25 * Math.Sin(tt * 0.9), 0.35 * Math.Cos(tt * 1.7))),
+                    new Vec3(0.35 * Math.Cos(tt * 1.1), 1.2 + 0.22 * Math.Sin(tt * 1.5), 0.30 * Math.Sin(tt * 0.8))
+                );
+                SE3 rNow = refAt(t);
+                // UTK lags controller by 35 ms
+                SE3 tNow = trueWorldInv * refAt(t - trueLatency) * trueMount;
+                bool isOut = (f % 15 == 7);
+                double ps = isOut ? 0.25 : 0.0015, rs = isOut ? 0.20 : 0.002;
+                Vec3 dp = new Vec3((rng.NextDouble() - 0.5) * 2 * ps, (rng.NextDouble() - 0.5) * 2 * ps, (rng.NextDouble() - 0.5) * 2 * ps);
+                Vec3 dr = new Vec3((rng.NextDouble() - 0.5) * 2 * rs, (rng.NextDouble() - 0.5) * 2 * rs, (rng.NextDouble() - 0.5) * 2 * rs);
+                SE3 noisyT = new SE3(Quat.Exp(dr) * tNow.R, tNow.T + dp);
+                if (batch.FeedFrame(rNow, noisyT, t)) break;
+            }
+            SE3 bw, bm;
+            bool bSolved = batch.Solve(out bw, out bm);
+            sw2.Stop();
+            double bPosMm = (bw.T - trueWorld.T).Norm() * 1000.0;
+            double bRotDeg = Quat.AngleDeg(bw.R, trueWorld.R);
+            Console.WriteLine("\n=== BatchHandCalibrator Self-Test (250 samples + 35ms Wi-Fi lag + outliers) ===");
+            Console.WriteLine("Collected: " + batch.CollectedCount + " | Inliers: " + batch.InlierCount + " | Est Latency: " + batch.EstimatedLatencyMs.ToString("F1") + " ms");
+            Console.WriteLine("World Pos Error : " + bPosMm.ToString("F2") + " mm");
+            Console.WriteLine("World Rot Error : " + bRotDeg.ToString("F3") + " deg");
+            Console.WriteLine("Solver RMS      : " + batch.RmsPosMm.ToString("F2") + " mm / " + batch.RmsRotDeg.ToString("F3") + " deg");
+            Console.WriteLine("Batch Solve Time: " + sw2.ElapsedMilliseconds + " ms");
+            bool ok2 = bSolved && bPosMm < 3.0 && bRotDeg < 0.25 && Math.Abs(batch.EstimatedLatencyMs - 35.0) < 6.0;
+            Console.WriteLine("SELF_TEST (Batch): " + (ok2 ? "PASS" : "FAIL"));
+            return (ok && ok2) ? 0 : 1;
         }
 
         public int RunOverlay()
@@ -484,44 +523,85 @@ namespace UtkVrOverlay
 
         void StepContinuousCalibration(TrackedDevicePose_t[] poses, double now)
         {
+            if (handCalSolving) return;
             if ((!handCalActive && !continuousEnabled) || refUtkId == OpenVR.k_unTrackedDeviceIndexInvalid) return;
 
-            uint refDevId = handCalActive
-                ? (handCalUseLeft ? leftCtrlId : rightCtrlId)
-                : OpenVR.k_unTrackedDeviceIndex_Hmd;
-            if (refDevId == OpenVR.k_unTrackedDeviceIndexInvalid || refDevId >= poses.Length) return;
+            if (handCalActive)
+            {
+                if (now < handCalStartAt) return; // wait for driver identity reset to settle
+                uint cid = handCalUseLeft ? leftCtrlId : rightCtrlId;
+                if (cid == OpenVR.k_unTrackedDeviceIndexInvalid || cid >= poses.Length) return;
+                var ctrl = poses[cid];
+                var trk = poses[refUtkId];
+                if (!ctrl.bDeviceIsConnected || !ctrl.bPoseIsValid || !trk.bDeviceIsConnected || !trk.bPoseIsValid)
+                    return;
+                // Because we cleared SpaceCal transform on refUtkId before starting, trk is 100% raw UTK pose!
+                SE3 refPose = FromOpenVrPose(ctrl.mDeviceToAbsoluteTracking);
+                SE3 rawTgtPose = FromOpenVrPose(trk.mDeviceToAbsoluteTracking);
+                bool doneCollecting = batchCal.FeedFrame(refPose, rawTgtPose, now);
+                if (batchCal.CollectedCount % 5 == 0 || doneCollecting) dirty = true;
 
-            var refDev = poses[refDevId];
-            var trk = poses[refUtkId];
-            if (!refDev.bDeviceIsConnected || !refDev.bPoseIsValid || !trk.bDeviceIsConnected || !trk.bPoseIsValid)
+                if (doneCollecting)
+                {
+                    handCalActive = false;
+                    handCalSolving = true;
+                    Toast("已收满 " + batchCal.CollectedCount + " 个样本，正在全局优化与延迟对齐…");
+                    uint capturedRefId = refUtkId;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        SE3 solvedW, solvedM;
+                        bool ok = batchCal.Solve(out solvedW, out solvedM);
+                        handCalSolving = false;
+                        if (ok)
+                        {
+                            cal.LoadProfile(solvedW, solvedM);
+                            appliedWorldTransform = solvedW;
+                            hasAppliedTransform = true;
+                            lastBatchLatencyMs = batchCal.EstimatedLatencyMs;
+                            ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0);
+                            string sn = utkSerials.ContainsKey(capturedRefId) ? utkSerials[capturedRefId] : "";
+                            SpaceCalProfileStore.Save(sn, solvedW, solvedM);
+                            try { Console.Beep(1320, 120); Console.Beep(1760, 180); } catch { }
+                            Toast("手柄校准完成！误差 " + batchCal.RmsPosMm.ToString("F1") + " mm / " + batchCal.RmsRotDeg.ToString("F2") + "° · 延迟补偿 " + batchCal.EstimatedLatencyMs.ToString("F0") + "ms");
+                        }
+                        else
+                        {
+                            // Restore previous transform if we had one
+                            if (cal.HasValidSolution)
+                            {
+                                appliedWorldTransform = cal.WorldTransform;
+                                hasAppliedTransform = true;
+                                ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0);
+                            }
+                            try { Console.Beep(440, 220); } catch { }
+                            Toast("校准未收敛（请贴紧手柄并加大 8 字转动幅度后重试）");
+                        }
+                        dirty = true;
+                    });
+                }
+                return;
+            }
+
+            // Optional Continuous Calibration (HMD + head-mounted UTK, OFF by default)
+            var hmd = poses[OpenVR.k_unTrackedDeviceIndex_Hmd];
+            var ctrk = poses[refUtkId];
+            if (!hmd.bDeviceIsConnected || !hmd.bPoseIsValid || !ctrk.bDeviceIsConnected || !ctrk.bPoseIsValid)
             {
                 cal.NotifyTrackingInvalid(now);
                 return;
             }
-            SE3 refPose = FromOpenVrPose(refDev.mDeviceToAbsoluteTracking);
-            SE3 trackedPose = FromOpenVrPose(trk.mDeviceToAbsoluteTracking);
-            // Undo our currently applied transform in closed form to recover raw UTK SLAM pose
+            SE3 hmdPose = FromOpenVrPose(hmd.mDeviceToAbsoluteTracking);
+            SE3 trackedPose = FromOpenVrPose(ctrk.mDeviceToAbsoluteTracking);
             SE3 rawTargetPose = hasAppliedTransform ? (appliedWorldTransform.Inverse() * trackedPose) : trackedPose;
 
-            bool force = forceSolveNext || (handCalActive && cal.SampleCount >= HandCalTargetSamples - 1);
+            bool force = forceSolveNext;
             forceSolveNext = false;
-            bool solved = cal.Feed(refPose, rawTargetPose, now, force);
-            if (handCalActive) dirty = true;
-
-            if (solved)
+            if (cal.Feed(hmdPose, rawTargetPose, now, force))
             {
                 appliedWorldTransform = cal.WorldTransform;
                 hasAppliedTransform = true;
                 ApplyTransformToAllUtks(now);
-                if (handCalActive && cal.SampleCount >= HandCalTargetSamples)
-                {
-                    handCalActive = false;
-                    string sn = utkSerials.ContainsKey(refUtkId) ? utkSerials[refUtkId] : "";
-                    SpaceCalProfileStore.Save(sn, cal.WorldTransform, cal.MountTransform);
-                    try { Console.Beep(1320, 120); Console.Beep(1760, 180); } catch { }
-                    Toast("手柄校准完成！误差 " + cal.RmsPosMm.ToString("F1") + " mm / " + cal.RmsRotDeg.ToString("F2") + "°，已同步全部追踪器");
-                }
-                else if (now - lastSaveTime > 10.0 || force)
+                if (now - lastSaveTime > 10.0 || force)
                 {
                     lastSaveTime = now;
                     string sn = utkSerials.ContainsKey(refUtkId) ? utkSerials[refUtkId] : "";
@@ -594,13 +674,23 @@ namespace UtkVrOverlay
                         handCalUseLeft = false;
                         Toast("已选择：右手柄 + UTK 校准");
                         break;
+                    case "hand_samples_cycle":
+                        handCalTargetSamples = handCalTargetSamples == 150 ? 250 : handCalTargetSamples == 250 ? 450 : 150;
+                        Toast("采样档位：" + handCalTargetSamples + " 点");
+                        break;
                     case "hand_start":
                         if (handCalActive)
                         {
                             handCalActive = false;
+                            if (cal.HasValidSolution)
+                            {
+                                appliedWorldTransform = cal.WorldTransform;
+                                hasAppliedTransform = true;
+                                ApplyTransformToAllUtks(clock.Elapsed.TotalSeconds + 1.0);
+                            }
                             Toast("已取消手柄校准");
                         }
-                        else
+                        else if (!handCalSolving)
                         {
                             uint cid = handCalUseLeft ? leftCtrlId : rightCtrlId;
                             if (cid == OpenVR.k_unTrackedDeviceIndexInvalid)
@@ -614,10 +704,14 @@ namespace UtkVrOverlay
                             else
                             {
                                 continuousEnabled = false;
-                                cal.Reset(true);
+                                // Critical: clear any prior SpaceCal transform on refUtkId so we capture 100% raw poses
+                                ipc.SetDeviceTransform(refUtkId, false, SE3.Identity, 1.0);
+                                hasAppliedTransform = false;
+                                batchCal.Start(handCalTargetSamples);
+                                handCalStartAt = clock.Elapsed.TotalSeconds + 0.25;
                                 handCalActive = true;
                                 try { Console.Beep(880, 100); } catch { }
-                                Toast("请把 UTK 紧贴在" + (handCalUseLeft ? "左" : "右") + "手柄上，缓慢画 8 字转动手腕…");
+                                Toast("请把 UTK 紧贴" + (handCalUseLeft ? "左" : "右") + "手柄缓慢画 8 字（目标 " + handCalTargetSamples + " 点）…");
                             }
                         }
                         break;
@@ -777,16 +871,21 @@ namespace UtkVrOverlay
             g.DrawString(refSn, FBold, new SolidBrush(Text), 58, 272);
             AddBtn(g, "cal_ref_next", "切换 UTK", new Rectangle(470, 250, 112, 44), Surface, Text, utkIds.Count > 1 && !handCalActive);
 
-            // Row 3: Big Primary Button for Guided Controller + UTK Calibration
-            string handBtnTxt = handCalActive
-                ? ("校准中 (" + cal.SampleCount + "/" + HandCalTargetSamples + ") · 点此取消")
+            // Row 3: Big Primary Button + Precision Mode Selector (150 / 250 / 450 samples)
+            string modeName = handCalTargetSamples == 150 ? "快速 150点" : handCalTargetSamples == 250 ? "标准 250点" : "高精 450点";
+            string handBtnTxt = handCalSolving
+                ? "正在全局优化与延迟对齐…"
+                : handCalActive
+                ? ("采集中 (" + batchCal.CollectedCount + "/" + handCalTargetSamples + ") · 点此取消")
                 : ("开始 " + (handCalUseLeft ? "左手柄" : "右手柄") + " + UTK 8字校准");
-            AddBtn(g, "hand_start", handBtnTxt, new Rectangle(42, 322, 556, 62),
-                handCalActive ? Color.FromArgb(88, 56, 24) : Accent, handCalActive ? Warn : AccentInk);
+            AddBtn(g, "hand_start", handBtnTxt, new Rectangle(42, 322, 412, 62),
+                handCalActive ? Color.FromArgb(88, 56, 24) : Accent, handCalActive ? Warn : AccentInk, !handCalSolving);
+            AddBtn(g, "hand_samples_cycle", modeName, new Rectangle(466, 322, 132, 62), Surface, Text, !handCalActive && !handCalSolving);
 
             // Progress bar during hand calibration
             FillCard(g, new Rectangle(42, 396, 556, 16), Inset, Line, 6);
-            int pct = handCalActive ? Math.Min(100, cal.SampleCount * 100 / HandCalTargetSamples) : (cal.HasValidSolution ? 100 : 0);
+            int pct = handCalActive ? Math.Min(100, batchCal.CollectedCount * 100 / Math.Max(1, handCalTargetSamples))
+                : handCalSolving ? 100 : (cal.HasValidSolution ? 100 : 0);
             if (pct > 0)
             {
                 int pw = Math.Max(14, 556 * pct / 100);
@@ -805,20 +904,24 @@ namespace UtkVrOverlay
             g.DrawString(ipcStr, FSmall, new SolidBrush(ipc.Connected ? Ok : Warn), 58, 530);
 
             // Status hint
-            string statusLine = handCalActive
-                ? ("请将 UTK 紧贴" + (handCalUseLeft ? "左" : "右") + "手柄缓慢画 8 字… 覆盖角 " + cal.MaxAngleSpanDeg.ToString("F0") + "°")
+            string statusLine = handCalSolving
+                ? "正在全局求解 12 自由度变换并自动补偿 Wi-Fi 延迟…"
+                : handCalActive
+                ? ("请将 UTK 紧贴" + (handCalUseLeft ? "左" : "右") + "手柄缓慢画 8 字… 覆盖角 " + batchCal.MaxAngleSpanDeg.ToString("F0") + "°")
                 : cal.StatusText;
-            g.DrawString(statusLine, FNorm, new SolidBrush(handCalActive ? Warn : cal.HasValidSolution ? Ok : Dim), 44, 584);
-            g.DrawString("无需卡死固定角度：LM + Cauchy IRLS 自动联合解算贴合偏移与世界空间变换。", FSmall, new SolidBrush(Dim), 44, 622);
+            g.DrawString(statusLine, FNorm, new SolidBrush(handCalActive || handCalSolving ? Warn : cal.HasValidSolution ? Ok : Dim), 44, 584);
+            g.DrawString("采满后一次性全局优化（自动补偿 Wi-Fi 延迟），采样期间零偏移干扰。", FSmall, new SolidBrush(Dim), 44, 622);
 
             // Right card: Live Precision Telemetry
             FillCard(g, new Rectangle(640, 110, 620, 610), Panel, Line, 14);
             g.DrawString("实时精度与空间变换", FSec, new SolidBrush(Text), 662, 132);
 
-            DrawMetricBox(g, new Rectangle(662, 184, 280, 120), "位置残差 RMS", cal.HasValidSolution ? cal.RmsPosMm.ToString("F1") + " mm" : "--", cal.RmsPosMm < 10 ? Ok : Warn);
-            DrawMetricBox(g, new Rectangle(958, 184, 280, 120), "姿态残差 RMS", cal.HasValidSolution ? cal.RmsRotDeg.ToString("F2") + "°" : "--", cal.RmsRotDeg < 1.0 ? Ok : Warn);
-            DrawMetricBox(g, new Rectangle(662, 320, 280, 120), "多样性关键样本", cal.SampleCount + " / " + (handCalActive ? HandCalTargetSamples : ContinuousCalEngine.MaxSamples), Accent);
-            DrawMetricBox(g, new Rectangle(958, 320, 280, 120), "覆盖旋转角", cal.MaxAngleSpanDeg.ToString("F0") + "°", cal.MaxAngleSpanDeg >= 18 ? Ok : Warn);
+            double dispRmsP = batchCal.RmsPosMm > 0 ? batchCal.RmsPosMm : cal.RmsPosMm;
+            double dispRmsR = batchCal.RmsRotDeg > 0 ? batchCal.RmsRotDeg : cal.RmsRotDeg;
+            DrawMetricBox(g, new Rectangle(662, 184, 280, 120), "位置残差 RMS", cal.HasValidSolution ? dispRmsP.ToString("F1") + " mm" : "--", dispRmsP < 10 ? Ok : Warn);
+            DrawMetricBox(g, new Rectangle(958, 184, 280, 120), "姿态残差 RMS", cal.HasValidSolution ? dispRmsR.ToString("F2") + "°" : "--", dispRmsR < 1.0 ? Ok : Warn);
+            DrawMetricBox(g, new Rectangle(662, 320, 280, 120), "采集样本进度", handCalActive ? (batchCal.CollectedCount + " / " + handCalTargetSamples) : (batchCal.InlierCount > 0 ? (batchCal.InlierCount + " 内点") : (cal.SampleCount + " / " + ContinuousCalEngine.MaxSamples)), Accent);
+            DrawMetricBox(g, new Rectangle(958, 320, 280, 120), "Wi-Fi 延迟补偿", lastBatchLatencyMs != 0 ? (lastBatchLatencyMs.ToString("+0;-0") + " ms") : (batchCal.MaxAngleSpanDeg.ToString("F0") + "°"), Ok);
 
             var wt = cal.WorldTransform;
             var eul = wt.R.ToEulerDeg();

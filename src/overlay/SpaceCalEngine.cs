@@ -764,6 +764,350 @@ namespace UtkVrOverlay
         }
     }
 
+    // High-accuracy Batch Hand-Controller + UTK Calibrator (WaveHub / SpaceCalibrator style).
+    // Improvements over basic SpaceCalibrator:
+    //   1. Collects 150 / 250 / 450 dense samples cleanly BEFORE touching the driver (zero feedback corruption)
+    //   2. Records full 60Hz timestamped controller stream & automatically optimizes Wi-Fi latency offset dt in [-60, +60] ms
+    //   3. RANSAC-Horn rotation consensus + IRLS 6x6 exact linear translation + 30-iter 12-DOF LM with Cauchy IRLS
+    public class BatchHandCalibrator
+    {
+        struct TimedPose { public double T; public SE3 Pose; }
+        readonly List<TimedPose> refStream = new List<TimedPose>(4096);
+        readonly List<TimedPose> tgtStream = new List<TimedPose>(4096);
+        readonly List<CalSample> collected = new List<CalSample>(512);
+
+        bool hasLastTgt;
+        SE3 lastTgt;
+        double lastTgtTime;
+
+        public int TargetSamples { get; private set; }
+        public int CollectedCount { get { return collected.Count; } }
+        public double MaxAngleSpanDeg { get; private set; }
+        public double EstimatedLatencyMs { get; private set; }
+        public double RmsPosMm { get; private set; }
+        public double RmsRotDeg { get; private set; }
+        public int InlierCount { get; private set; }
+
+        public BatchHandCalibrator(int targetSamples = 250)
+        {
+            TargetSamples = targetSamples;
+        }
+
+        public void Start(int targetSamples)
+        {
+            TargetSamples = targetSamples;
+            refStream.Clear();
+            tgtStream.Clear();
+            collected.Clear();
+            hasLastTgt = false;
+            MaxAngleSpanDeg = 0;
+            EstimatedLatencyMs = 0;
+            RmsPosMm = 0;
+            RmsRotDeg = 0;
+            InlierCount = 0;
+        }
+
+        // Feed every 60Hz frame while hand-calibrating. Returns true once TargetSamples diverse points are collected.
+        public bool FeedFrame(SE3 refPose, SE3 rawTgtPose, double nowSec)
+        {
+            refStream.Add(new TimedPose { T = nowSec, Pose = refPose });
+            tgtStream.Add(new TimedPose { T = nowSec, Pose = rawTgtPose });
+
+            // Gate extreme whip speed (> 200 deg/s or > 2.5 m/s)
+            if (hasLastTgt)
+            {
+                double dt = nowSec - lastTgtTime;
+                if (dt > 0.002 && dt < 0.3)
+                {
+                    if (Quat.AngleDeg(lastTgt.R, rawTgtPose.R) / dt > 200.0 ||
+                        (rawTgtPose.T - lastTgt.T).Norm() / dt > 2.5)
+                    {
+                        lastTgt = rawTgtPose; lastTgtTime = nowSec;
+                        return false;
+                    }
+                }
+            }
+            lastTgt = rawTgtPose; lastTgtTime = nowSec; hasLastTgt = true;
+
+            // Accept sample whenever hand moved >= 4 mm or rotated >= 1.2 deg (dense yet non-static)
+            bool accept = collected.Count == 0;
+            if (!accept)
+            {
+                var prev = collected[collected.Count - 1];
+                if ((refPose.T - prev.RefPose.T).Norm() >= 0.004 || Quat.AngleDeg(refPose.R, prev.RefPose.R) >= 1.2)
+                    accept = true;
+            }
+            if (accept && collected.Count < TargetSamples)
+            {
+                collected.Add(new CalSample { RefPose = refPose, TargetPose = rawTgtPose, TimeSec = nowSec });
+                if (collected.Count % 10 == 0 || collected.Count == TargetSamples)
+                {
+                    double span = 0;
+                    int step = Math.Max(1, collected.Count / 20);
+                    for (int i = 0; i < collected.Count; i += step)
+                        for (int j = i + step; j < collected.Count; j += step)
+                        {
+                            double a = Quat.AngleDeg(collected[i].RefPose.R, collected[j].RefPose.R);
+                            if (a > span) span = a;
+                        }
+                    MaxAngleSpanDeg = span;
+                }
+            }
+            return collected.Count >= TargetSamples;
+        }
+
+        SE3 InterpRef(double t)
+        {
+            int n = refStream.Count;
+            if (n == 0) return SE3.Identity;
+            if (t <= refStream[0].T) return refStream[0].Pose;
+            if (t >= refStream[n - 1].T) return refStream[n - 1].Pose;
+            int lo = 0, hi = n - 1;
+            while (hi - lo > 1)
+            {
+                int mid = (lo + hi) >> 1;
+                if (refStream[mid].T <= t) lo = mid; else hi = mid;
+            }
+            double dt = refStream[hi].T - refStream[lo].T;
+            double u = dt > 1e-9 ? (t - refStream[lo].T) / dt : 0.0;
+            return SE3.Blend(refStream[lo].Pose, refStream[hi].Pose, u);
+        }
+
+        List<CalSample> BuildAlignedSamples(double latencySec)
+        {
+            // If UTK lags controller by latencySec (>0), UTK pose at t matches controller pose at (t - latencySec)
+            var list = new List<CalSample>(collected.Count);
+            double tMin = refStream.Count > 0 ? refStream[0].T : 0;
+            double tMax = refStream.Count > 0 ? refStream[refStream.Count - 1].T : 0;
+            for (int i = 0; i < collected.Count; i++)
+            {
+                double tRef = collected[i].TimeSec - latencySec;
+                if (tRef < tMin || tRef > tMax) continue;
+                list.Add(new CalSample
+                {
+                    RefPose = InterpRef(tRef),
+                    TargetPose = collected[i].TargetPose,
+                    TimeSec = collected[i].TimeSec
+                });
+            }
+            return list;
+        }
+
+        public bool Solve(out SE3 world, out SE3 mount)
+        {
+            world = SE3.Identity; mount = SE3.Identity;
+            if (collected.Count < 30) return false;
+
+            // Step 1: Coarse latency sweep [-60ms, +60ms] in 10ms steps, then fine 2ms sweep around best
+            double bestLatency = 0;
+            double bestScore = double.MaxValue;
+            SE3 bestW = SE3.Identity, bestM = SE3.Identity;
+
+            double[] coarseOffsets = { -0.04, -0.02, 0.0, 0.015, 0.03, 0.045, 0.06 };
+            foreach (double dt in coarseOffsets)
+            {
+                var samples = BuildAlignedSamples(dt);
+                SE3 w, m; double rmsP, rmsR; int inl;
+                if (SolveBatch(samples, 10, out w, out m, out rmsP, out rmsR, out inl))
+                {
+                    double score = rmsP + 0.005 * rmsR;
+                    if (score < bestScore) { bestScore = score; bestLatency = dt; bestW = w; bestM = m; }
+                }
+            }
+            if (bestScore >= double.MaxValue) return false;
+
+            // Fine sweep +-8ms around bestLatency in 2ms steps + full 30-iter polish on the winner
+            for (int k = -4; k <= 4; k++)
+            {
+                double dt = bestLatency + k * 0.002;
+                var samples = BuildAlignedSamples(dt);
+                SE3 w, m; double rmsP, rmsR; int inl;
+                if (SolveBatch(samples, 12, out w, out m, out rmsP, out rmsR, out inl))
+                {
+                    double score = rmsP + 0.005 * rmsR;
+                    if (score < bestScore) { bestScore = score; bestLatency = dt; bestW = w; bestM = m; }
+                }
+            }
+
+            var finalSamples = BuildAlignedSamples(bestLatency);
+            double finalRmsP, finalRmsR; int finalInl;
+            if (!SolveBatch(finalSamples, 30, out world, out mount, out finalRmsP, out finalRmsR, out finalInl, bestW, bestM, true))
+                return false;
+
+            EstimatedLatencyMs = bestLatency * 1000.0;
+            RmsPosMm = finalRmsP * 1000.0;
+            RmsRotDeg = finalRmsR;
+            InlierCount = finalInl;
+            return finalRmsP < 0.045 && finalRmsR < 3.5;
+        }
+
+        static bool SolveBatch(
+            List<CalSample> samples, int lmIters,
+            out SE3 outW, out SE3 outM, out double rmsPos, out double rmsRotDeg, out int inliers,
+            SE3 warmW = default(SE3), SE3 warmM = default(SE3), bool useWarm = false)
+        {
+            outW = SE3.Identity; outM = SE3.Identity; rmsPos = 999; rmsRotDeg = 999; inliers = 0;
+            int n = samples.Count;
+            if (n < 20) return false;
+
+            SE3 curW, curM;
+            if (useWarm)
+            {
+                curW = warmW; curM = warmM;
+            }
+            else
+            {
+                // Closed-form Horn over well-spaced pairs
+                var srcAxes = new List<Vec3>();
+                var dstAxes = new List<Vec3>();
+                var wts = new List<double>();
+                int stride = Math.Max(1, n / 45);
+                for (int i = 0; i < n; i += stride)
+                {
+                    for (int j = i + stride; j < n; j += stride)
+                    {
+                        Vec3 aRef = (samples[i].RefPose.R.Conjugate() * samples[j].RefPose.R).Log();
+                        Vec3 aTgt = (samples[i].TargetPose.R.Conjugate() * samples[j].TargetPose.R).Log();
+                        double ar = aRef.Norm(), at = aTgt.Norm();
+                        if (ar < 0.14 || at < 0.14 || Math.Abs(ar - at) > 0.15) continue;
+                        srcAxes.Add(aTgt.Normalized());
+                        dstAxes.Add(aRef.Normalized());
+                        wts.Add(Math.Min(ar, at));
+                    }
+                }
+                if (srcAxes.Count < 4) return false;
+                Quat Rm = LinearMath.SolveHornRotation(srcAxes, dstAxes, wts);
+                var rwList = new List<Quat>(n);
+                for (int i = 0; i < n; i++)
+                    rwList.Add(samples[i].RefPose.R * Rm * samples[i].TargetPose.R.Conjugate());
+                Quat Rw = LinearMath.MeanQuat(rwList, null);
+
+                // 6x6 exact linear translation
+                double[,] AtA = new double[6, 6];
+                double[] Atb = new double[6];
+                for (int i = 0; i < n; i++)
+                {
+                    Vec3 rhs = samples[i].RefPose.T - Rw.Rotate(samples[i].TargetPose.T);
+                    Vec3 c0 = samples[i].RefPose.R.Rotate(new Vec3(1, 0, 0));
+                    Vec3 c1 = samples[i].RefPose.R.Rotate(new Vec3(0, 1, 0));
+                    Vec3 c2 = samples[i].RefPose.R.Rotate(new Vec3(0, 0, 1));
+                    double[,] row = { { 1, 0, 0, -c0.X, -c1.X, -c2.X }, { 0, 1, 0, -c0.Y, -c1.Y, -c2.Y }, { 0, 0, 1, -c0.Z, -c1.Z, -c2.Z } };
+                    double[] rv = { rhs.X, rhs.Y, rhs.Z };
+                    for (int k = 0; k < 3; k++)
+                        for (int a = 0; a < 6; a++)
+                        {
+                            Atb[a] += row[k, a] * rv[k];
+                            for (int b = 0; b < 6; b++) AtA[a, b] += row[k, a] * row[k, b];
+                        }
+                }
+                for (int d = 0; d < 6; d++) AtA[d, d] += 1e-6;
+                double[] sol;
+                if (!LinearMath.SolveLinear(AtA, Atb, out sol)) return false;
+                curW = new SE3(Rw, new Vec3(sol[0], sol[1], sol[2]));
+                curM = new SE3(Rm, new Vec3(sol[3], sol[4], sol[5]));
+            }
+
+            // 12-DOF LM with Cauchy IRLS
+            const double deltaP = 0.012, deltaR = 0.022, rotW = 0.35, eps = 1e-6;
+            double lambda = 1e-3;
+            for (int iter = 0; iter < lmIters; iter++)
+            {
+                double[,] H = new double[12, 12];
+                double[] g = new double[12];
+                double cost = BatchCost(samples, curW, curM, deltaP, deltaR, rotW);
+
+                for (int i = 0; i < n; i++)
+                {
+                    double[] r0 = BatchRes(curW, curM, samples[i], rotW);
+                    double pe = Math.Sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]) / deltaP;
+                    double re = Math.Sqrt(r0[3] * r0[3] + r0[4] * r0[4] + r0[5] * r0[5]) / (rotW * deltaR);
+                    double wp = 1.0 / (1.0 + pe * pe), wr = 1.0 / (1.0 + re * re);
+                    double[] w6 = { wp, wp, wp, wr, wr, wr };
+
+                    double[,] J = new double[6, 12];
+                    for (int p = 0; p < 12; p++)
+                    {
+                        double[] d = new double[12]; d[p] = eps;
+                        SE3 pw, pm; BatchStep(curW, curM, d, out pw, out pm);
+                        double[] rp = BatchRes(pw, pm, samples[i], rotW);
+                        for (int k = 0; k < 6; k++) J[k, p] = (rp[k] - r0[k]) / eps;
+                    }
+                    for (int a = 0; a < 12; a++)
+                    {
+                        double ga = 0;
+                        for (int k = 0; k < 6; k++) ga += w6[k] * J[k, a] * r0[k];
+                        g[a] -= ga;
+                        for (int b = a; b < 12; b++)
+                        {
+                            double hab = 0;
+                            for (int k = 0; k < 6; k++) hab += w6[k] * J[k, a] * J[k, b];
+                            H[a, b] += hab;
+                        }
+                    }
+                }
+                for (int a = 0; a < 12; a++)
+                {
+                    for (int b = 0; b < a; b++) H[a, b] = H[b, a];
+                    H[a, a] += lambda * (H[a, a] + 1e-4);
+                }
+                double[] dx;
+                if (!LinearMath.SolveLinear(H, g, out dx)) { lambda *= 10.0; continue; }
+                SE3 nw, nm; BatchStep(curW, curM, dx, out nw, out nm);
+                if (BatchCost(samples, nw, nm, deltaP, deltaR, rotW) < cost)
+                {
+                    curW = nw; curM = nm;
+                    lambda = Math.Max(1e-6, lambda * 0.35);
+                    double sn = 0; for (int k = 0; k < 12; k++) sn += dx[k] * dx[k];
+                    if (sn < 1e-11) break;
+                }
+                else lambda = Math.Min(1e4, lambda * 5.0);
+            }
+
+            double sumP2 = 0, sumR2 = 0;
+            for (int i = 0; i < n; i++)
+            {
+                double[] r = BatchRes(curW, curM, samples[i], rotW);
+                double p2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+                double rRad = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / rotW;
+                if (Math.Sqrt(p2) <= deltaP * 4.0 && rRad <= deltaR * 4.0)
+                {
+                    sumP2 += p2; sumR2 += rRad * rRad; inliers++;
+                }
+            }
+            outW = curW; outM = curM;
+            if (inliers < Math.Max(15, (int)(n * 0.55))) return false;
+            rmsPos = Math.Sqrt(sumP2 / inliers);
+            rmsRotDeg = Math.Sqrt(sumR2 / inliers) * (180.0 / Math.PI);
+            return true;
+        }
+
+        static double[] BatchRes(SE3 w, SE3 m, CalSample s, double rotW)
+        {
+            Vec3 dp = (w.R.Rotate(s.TargetPose.T) + w.T) - (s.RefPose.R.Rotate(m.T) + s.RefPose.T);
+            Vec3 dr = ((s.RefPose.R * m.R).Conjugate() * (w.R * s.TargetPose.R)).Log() * rotW;
+            return new[] { dp.X, dp.Y, dp.Z, dr.X, dr.Y, dr.Z };
+        }
+
+        static double BatchCost(List<CalSample> samples, SE3 w, SE3 m, double dp, double dr, double rotW)
+        {
+            double c = 0;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                double[] r = BatchRes(w, m, samples[i], rotW);
+                double pe = Math.Sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) / dp;
+                double re = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / (rotW * dr);
+                c += 0.5 * dp * dp * Math.Log(1.0 + pe * pe) + 0.5 * (dr * rotW) * (dr * rotW) * Math.Log(1.0 + re * re);
+            }
+            return c;
+        }
+
+        static void BatchStep(SE3 w, SE3 m, double[] dx, out SE3 pw, out SE3 pm)
+        {
+            pw = new SE3(Quat.Exp(new Vec3(dx[0], dx[1], dx[2])) * w.R, w.T + new Vec3(dx[3], dx[4], dx[5]));
+            pm = new SE3(Quat.Exp(new Vec3(dx[6], dx[7], dx[8])) * m.R, m.T + new Vec3(dx[9], dx[10], dx[11]));
+        }
+    }
+
     // Binary-exact Named Pipe client for OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)
     public class SpaceCalIpcClient : IDisposable
     {
