@@ -98,6 +98,13 @@ def merge_same_origin_maps(
     if not source_dirs:
         raise ValueError("至少需要一个地图目录。")
 
+    # Guard against out_dir colliding with or containing any input source directory
+    out_resolved = out_dir.resolve()
+    for p in source_dirs:
+        src_resolved = Path(p).resolve()
+        if out_resolved == src_resolved or out_resolved in src_resolved.parents or src_resolved in out_resolved.parents:
+            raise ValueError(f"输出目录 {out_dir} 不能与输入源目录 {p} 相同或存在包含关系。")
+
     metas = [read_map_meta(Path(p)) for p in source_dirs]
     # Pick the richest map (most good keyframes, then most good mappoints) as base
     metas.sort(key=lambda m: (m["good_kfs"], m["good_mps"]), reverse=True)
@@ -107,13 +114,14 @@ def merge_same_origin_maps(
     compatible = [base]
     skipped = []
     for m in metas[1:]:
-        same_origin = (
-            m["map_id"] == base["map_id"]
-            and (
-                (m["create_sys_time"] and m["create_sys_time"] == base["create_sys_time"])
-                or (m["init_kf_id"] >= 0 and m["init_kf_id"] == base["init_kf_id"])
+        if base["create_sys_time"] and m["create_sys_time"]:
+            same_origin = m["map_id"] == base["map_id"] and m["create_sys_time"] == base["create_sys_time"]
+        else:
+            same_origin = (
+                m["map_id"] == base["map_id"]
+                and base["init_kf_id"] > 0
+                and m["init_kf_id"] == base["init_kf_id"]
             )
-        )
         if same_origin:
             compatible.append(m)
         else:
@@ -126,20 +134,20 @@ def merge_same_origin_maps(
                 }
             )
 
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = out_resolved.parent / f".merge-stage-{int(time.time() * 1000)}-{os.getpid()}"
+    stage_dir.mkdir(parents=True, exist_ok=False)
 
-    dst_gen = out_dir / "general.db"
-    dst_map = out_dir / f"map_{map_id}.db"
-    dst_kf = out_dir / f"kf_{map_id}.db"
+    dst_gen = stage_dir / "general.db"
+    dst_map = stage_dir / f"map_{map_id}.db"
+    dst_kf = stage_dir / f"kf_{map_id}.db"
 
     log(f"以 {base['dir'].name}（{base['good_kfs']} 关键帧 / {base['good_mps']} 地图点）为基底…")
     shutil.copy2(base["general_db"], dst_gen)
     shutil.copy2(base["map_db"], dst_map)
     shutil.copy2(base["kf_db"], dst_kf)
     if (base["dir"] / "gravity_info.bin").is_file():
-        shutil.copy2(base["dir"] / "gravity_info.bin", out_dir / "gravity_info.bin")
+        shutil.copy2(base["dir"] / "gravity_info.bin", stage_dir / "gravity_info.bin")
 
     g_dst = sqlite3.connect(str(dst_gen))
     m_dst = sqlite3.connect(str(dst_map))
@@ -149,8 +157,8 @@ def merge_same_origin_maps(
     added_mps_total = 0
 
     try:
-        existing_kfs = set(r[0] for r in m_dst.execute("SELECT mnId FROM KeyFrame_main"))
-        existing_mps = set(r[0] for r in m_dst.execute("SELECT mnId FROM MapPoint_main"))
+        existing_kfs = set(m_dst.execute("SELECT deviceId, mnId FROM KeyFrame_main").fetchall())
+        existing_mps = set(m_dst.execute("SELECT deviceId, mnId FROM MapPoint_main").fetchall())
         good_kf_count = m_dst.execute("SELECT count(*) FROM KeyFrame_main WHERE mbBad=0").fetchone()[0]
         good_mp_count = m_dst.execute("SELECT count(*) FROM MapPoint_main WHERE mbBad=0").fetchone()[0]
 
@@ -162,51 +170,59 @@ def merge_same_origin_maps(
             try:
                 # 1. Select new non-colliding GOOD keyframes from donor, ranked by mature/fixed/timestamp
                 donor_kfs = m_src.execute(
-                    "SELECT mnId, mpParent FROM KeyFrame_main WHERE mbBad=0 ORDER BY bIsAlreadyMature DESC, mnId ASC"
+                    "SELECT deviceId, mnId, mpParent FROM KeyFrame_main WHERE mbBad=0 ORDER BY bIsAlreadyMature DESC, mnId ASC"
                 ).fetchall()
-                new_kf_ids = []
-                for kf_id, _parent in donor_kfs:
-                    if kf_id in existing_kfs:
+                new_kf_keys: list[tuple[int, int]] = []
+                for dev_id, kf_id, _parent in donor_kfs:
+                    key = (dev_id, kf_id)
+                    if key in existing_kfs:
                         continue
-                    if good_kf_count + len(new_kf_ids) >= max_keyframes:
+                    if good_kf_count + len(new_kf_keys) >= max_keyframes:
                         break
-                    new_kf_ids.append(kf_id)
+                    new_kf_keys.append(key)
 
-                if new_kf_ids:
-                    for kf_id in new_kf_ids:
-                        _copy_rows(m_src, m_dst, "KeyFrame_main", "mnId=?", (kf_id,))
-                        _copy_rows(m_src, m_dst, "KeyFrame_container", "mnId=?", (kf_id,))
-                        _copy_rows(m_src, m_dst, "KeyFrame_mat", "mnId=?", (kf_id,))
-                        _copy_rows(k_src, k_dst, "KeyFrame_pyramid", "mnId=?", (kf_id,))
-                        _copy_rows(g_src, g_dst, "database", "keyframe_id=? AND map_id=?", (kf_id, map_id))
-                    existing_kfs.update(new_kf_ids)
-                    good_kf_count += len(new_kf_ids)
-                    added_kfs_total += len(new_kf_ids)
+                if new_kf_keys:
+                    for dev_id, kf_id in new_kf_keys:
+                        _copy_rows(m_src, m_dst, "KeyFrame_main", "deviceId=? AND mnId=?", (dev_id, kf_id))
+                        _copy_rows(m_src, m_dst, "KeyFrame_container", "deviceId=? AND mnId=?", (dev_id, kf_id))
+                        _copy_rows(m_src, m_dst, "KeyFrame_mat", "deviceId=? AND mnId=?", (dev_id, kf_id))
+                        _copy_rows(k_src, k_dst, "KeyFrame_pyramid", "deviceId=? AND mnId=?", (dev_id, kf_id))
+                        _copy_rows(
+                            g_src,
+                            g_dst,
+                            "database",
+                            "keyframe_device_id=? AND keyframe_id=? AND map_id=?",
+                            (dev_id, kf_id, map_id),
+                        )
+                    existing_kfs.update(new_kf_keys)
+                    good_kf_count += len(new_kf_keys)
+                    added_kfs_total += len(new_kf_keys)
 
                 # 2. Select new non-colliding GOOD mappoints whose reference KF is in merged map
                 #    Rank by confidence: (mnFound / max(mnVisible, 1)) and nObs
                 donor_mps = m_src.execute(
-                    "SELECT mnId, mpRefKF, nObs, mnFound, mnVisible FROM MapPoint_main WHERE mbBad=0"
+                    "SELECT deviceId, mnId, mpRefKF_deviceId, mpRefKF, nObs, mnFound, mnVisible FROM MapPoint_main WHERE mbBad=0"
                 ).fetchall()
                 candidates = []
-                for mp_id, ref_kf, n_obs, found, vis in donor_mps:
-                    if mp_id in existing_mps:
+                for dev_id, mp_id, ref_dev, ref_kf, n_obs, found, vis in donor_mps:
+                    key = (dev_id, mp_id)
+                    if key in existing_mps:
                         continue
-                    if ref_kf not in existing_kfs:
+                    if (ref_dev, ref_kf) not in existing_kfs:
                         continue
                     conf = (float(found or 0) / max(float(vis or 1), 1.0)) * 10.0 + float(n_obs or 0)
-                    candidates.append((conf, mp_id))
+                    candidates.append((conf, dev_id, mp_id))
                 candidates.sort(reverse=True)
 
                 room = max(0, max_mappoints - good_mp_count)
-                new_mp_ids = [mp_id for _, mp_id in candidates[:room]]
-                for mp_id in new_mp_ids:
-                    _copy_rows(m_src, m_dst, "MapPoint_main", "mnId=?", (mp_id,))
-                    _copy_rows(m_src, m_dst, "MapPoint_container", "mnId=?", (mp_id,))
-                    _copy_rows(m_src, m_dst, "MapPoint_mat", "mnId=?", (mp_id,))
-                existing_mps.update(new_mp_ids)
-                good_mp_count += len(new_mp_ids)
-                added_mps_total += len(new_mp_ids)
+                new_mp_keys = [(dev_id, mp_id) for _, dev_id, mp_id in candidates[:room]]
+                for dev_id, mp_id in new_mp_keys:
+                    _copy_rows(m_src, m_dst, "MapPoint_main", "deviceId=? AND mnId=?", (dev_id, mp_id))
+                    _copy_rows(m_src, m_dst, "MapPoint_container", "deviceId=? AND mnId=?", (dev_id, mp_id))
+                    _copy_rows(m_src, m_dst, "MapPoint_mat", "deviceId=? AND mnId=?", (dev_id, mp_id))
+                existing_mps.update(new_mp_keys)
+                good_mp_count += len(new_mp_keys)
+                added_mps_total += len(new_mp_keys)
             finally:
                 g_src.close()
                 m_src.close()
@@ -244,7 +260,13 @@ def merge_same_origin_maps(
             chk = con.execute("PRAGMA integrity_check").fetchone()[0]
             if chk != "ok":
                 raise RuntimeError(f"融合后 {name} 完整性校验失败: {chk}")
-    finally:
+    except Exception:
+        g_dst.close()
+        m_dst.close()
+        k_dst.close()
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    else:
         g_dst.close()
         m_dst.close()
         k_dst.close()
@@ -270,7 +292,10 @@ def merge_same_origin_maps(
         "total_bytes": total_bytes,
         "files": files_info,
     }
-    (out_dir / "manifest.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (stage_dir / "manifest.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if out_resolved.exists():
+        shutil.rmtree(out_resolved)
+    stage_dir.rename(out_resolved)
     return result
 
 

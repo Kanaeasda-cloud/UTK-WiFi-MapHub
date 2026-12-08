@@ -192,9 +192,12 @@ class LogSource:
                 e = json.loads(line.lstrip("\ufeff"))
             except json.JSONDecodeError:
                 continue
+            peer_ip = str(e.get("peer", "")).split(":")[0]
             t = e.get("time_ns", 0) / 1e9
             kind = e.get("event")
             if kind == "udp_recv" and e.get("packet_class") == "compact_udp25":
+                if peer_ip != self.ip:
+                    continue
                 p = bytes.fromhex(e.get("preview_hex", ""))
                 if len(p) != 43:
                     continue
@@ -205,6 +208,8 @@ class LogSource:
                 n = math.sqrt(sum(c * c for c in q)) or 1.0
                 out.append((t, "pose", (fr[38] & 0x0F, tuple(c / n for c in q), struct.unpack("<fff", fr[4:16]))))
             elif kind == "recv" and e.get("port") == 9005 and e.get("payload_hex"):
+                if peer_ip != self.ip:
+                    continue
                 if e.get("peer") != self.peer:
                     self.peer = e.get("peer")
                     self.stream = bytearray()
@@ -212,6 +217,8 @@ class LogSource:
                 for text in self._slots():
                     out.append((t, "msg", text))
             elif kind == "send_ui_control" and self.replay:
+                if peer_ip and peer_ip != self.ip:
+                    continue
                 out.append((t, "sent", e.get("payload")))
         return out
 

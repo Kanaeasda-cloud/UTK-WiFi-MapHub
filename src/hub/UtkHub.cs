@@ -1212,8 +1212,17 @@ namespace UtkHub
 
         void OnRowAction(TrackerRow r, string action)
         {
-            if (action == "identify") PostAsync("/api/identify", D("target", r.Ip), "闪灯失败");
-            else if (Confirm("关闭追踪器 " + r.Serial + "？")) PostAsync("/api/poweroff", D("target", r.Ip), "关机失败");
+            if (action == "identify")
+            {
+                PostAsync("/api/identify", D("target", r.Ip), "闪灯失败");
+                return;
+            }
+            if (mapSyncActive || pcMapActive || roomActive || roomStarting)
+            {
+                MessageBox.Show(this, "当前正在执行地图拉取/灌入或房间校准，请等待结束后再关机。", "UTK Hub");
+                return;
+            }
+            if (Confirm("关闭追踪器 " + r.Serial + "？")) PostAsync("/api/poweroff", D("target", r.Ip), "关机失败");
         }
 
         void StartMapbuild()

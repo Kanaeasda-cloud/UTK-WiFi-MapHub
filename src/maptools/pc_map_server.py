@@ -165,6 +165,7 @@ class PCMapServer:
         ).encode("ascii")
 
         grav_path = map_dir / "gravity_info.bin"
+        self.used_default_gravity = not grav_path.is_file()
         grav_bytes = grav_path.read_bytes() if grav_path.is_file() else DEFAULT_GRAVITY_INFO
 
         # Map file key ("1".."8") -> (remote_path, bytes_or_Path)

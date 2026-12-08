@@ -1,6 +1,19 @@
 # Changelog & Project Timeline
 
-完整记录本项目从 2026-12-06 首次立项调研到 2026-12-07 全链路真机落地的演进历程。
+完整记录本项目从 2026-12-06 首次立项调研到真机全链路落地与持续修复的演进历程。
+
+---
+
+## 2026-12-09 (v1.0.1) — 交叉代码复核与 8 项 Bug 修复
+
+- **修复多机并发同步 IP 前缀串台**（`mapbuild_live.py`、`mapsync.py`）：解析 JSON 后精确比对 `peer` 的 IP 字段，防止 `192.168.0.7` 误吃 `192.168.0.77` 的消息。
+- **修复融合输出目录误删源地图**（`pc_map_merger.py`）：禁止 `--out` 与任意源目录相同或存在父子包含关系，并改为先在临时目录完成构建与校验后再原子替换。
+- **收紧同源融合判定与键去重**（`pc_map_merger.py`）：优先严格比对 `create_sys_time_`，避免两次独立扫描均从帧 0 起步被误合并；去重与词袋倒排索引查询纳入 `(deviceId, mnId)`。
+- **修复一键更新覆盖未就绪设备**（`hub_server.py`）：`start_pc_evolve` 仅对就绪（`positionValid`）设备灌图，与 UI 提示「未就绪设备本次不参与」严格一致。
+- **修复失败任务被误报成功**（`hub_server.py`）：设备收图但恢复追踪失败时不再吞掉 `error`；`0/N` 成功时正确置为失败态（`done=False`）。
+- **修复拉图早期握手异常变 `UnboundLocalError`**（`pc_map_puller.py`）：在 `try` 前初始化 `keepalive_stop` / `keepalive_task`，并使 `timeout` 参数实际生效。
+- **补全拉图三库 SQLite 完整性校验**（`pc_map_puller.py`）：拉取后对 `general.db`、`map_<id>.db`、`kf_<id>.db` 全部执行 `PRAGMA integrity_check`。
+- **补齐并发任务互斥保护与缺失 `index.html` 兜底**（`hub_server.py`、`UtkHub.cs`）：`start_mapbuild`、`start_map_sync`、`/api/poweroff`、`/api/service/stop` 及前端单行「关机」按钮全部拦截进行中的 PC 地图任务；无 `index.html` 时 `GET /` 返回简洁提示页不再报错；建图国家码支持 `UTK_COUNTRY` / 请求参数配置。
 
 ---
 

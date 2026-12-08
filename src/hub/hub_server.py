@@ -649,12 +649,13 @@ def room_active() -> bool:
     return _room is not None and _room.active
 
 
-def start_mapbuild(ip: str, resume: bool, receivers: list[str]) -> dict:
+def start_mapbuild(ip: str, resume: bool, receivers: list[str], country: str = "") -> dict:
     global _room
     if ip in receivers or len(set(receivers)) != len(receivers):
         return {"ok": False, "error": "地图源和接收设备不能重复。"}
+    cc = (country or os.environ.get("UTK_COUNTRY") or "CN").strip().upper()[:2] or "CN"
     with _lock:
-        if room_active() or map_sync_active() or _service_job["busy"]:
+        if room_active() or map_sync_active() or pc_map_active() or _service_job["busy"]:
             return {"ok": False, "error": "请等待当前操作结束。"}
         current = devices()
         if not current.get("debug"):
@@ -668,7 +669,7 @@ def start_mapbuild(ip: str, resume: bool, receivers: list[str]) -> dict:
         targets = [by_ip.get(address) for address in receivers]
         if any(not d or not d["serial"] or d["track"] not in ("tracking", "lost") for d in targets):
             return {"ok": False, "error": "选中的接收设备有离线的，请唤醒后再试。"}
-        args = argparse.Namespace(ip=ip, resume=resume, replay=None, no_send=False, mute=False, country="CN")
+        args = argparse.Namespace(ip=ip, resume=resume, replay=None, no_send=False, mute=False, country=cc)
         try:
             builder = mapbuild_live.Run(args)
         except (OSError, SystemExit) as exc:
@@ -874,13 +875,15 @@ def _push_many_parallel(
         ip = res["receiver"]
         sn = by_ip.get(ip, ip)
         pct = pct_start + int(done_cnt * (pct_end - pct_start) / max(1, total))
-        if res.get("received"):
+        err = res.get("error", "")
+        if res.get("received") and not err:
             ok_cnt += 1
             st = "已重新定位" if res.get("localized") else "已接收，轻晃即可定位"
             job.update(f"并发灌图中（{done_cnt}/{total}）：{sn} {st}", pct, f"完成灌图 -> {sn} ({st})")
+        elif res.get("received") and err:
+            job.update(f"并发灌图中（{done_cnt}/{total}）：{sn} 恢复异常", pct, f"警告 -> {sn} 已收图但恢复失败: {err}")
         else:
-            err = res.get("error", "")
-            job.update(f"并发灌图中（{done_cnt}/{total}）：{sn} 失败", pct, f"灌图失败 -> {sn}: {err}")
+            job.update(f"并发灌图中（{done_cnt}/{total}）：{sn} 失败", pct, f"灌图失败 -> {sn}: {err or '未确认收图'}")
 
     asyncio.run(
         pc_map_server.push_map_to_trackers(
@@ -936,8 +939,15 @@ def start_pc_evolve(fusion: bool, source_ip: str = "") -> dict:
             push_dir = pulled_dirs[0]
             map_id = pc_map_merger.read_map_meta(push_dir)["map_id"]
 
-        push_targets = online if fusion else [d for d in online if d["ip"] != pull_targets[0]["ip"]]
+        # Only push to ready (tracking) devices — matches the UI promise that unready devices will not participate
+        push_targets = tracking if fusion else [d for d in tracking if d["ip"] != pull_targets[0]["ip"]]
+        if not push_targets:
+            mode_name = "融合更新" if fusion else "直接同步"
+            job.update(f"{mode_name}完成：已保存地图 {map_id}（无其他待灌入设备）。", 100, "无需灌图")
+            return
         ok_cnt = _push_many_parallel(push_targets, push_dir, map_id, job, 52, 98, max_concurrency=10)
+        if ok_cnt == 0:
+            raise RuntimeError(f"灌图失败：0 / {len(push_targets)} 台设备成功。")
 
         mode_name = "融合更新" if fusion else "直接同步"
         job.update(f"{mode_name}完成：成功灌入 {ok_cnt} / {len(push_targets)} 台设备。", 100, f"全部完成 ({ok_cnt}/{len(push_targets)})")
@@ -955,6 +965,8 @@ def start_pc_pull() -> dict:
         ts = time.strftime("%Y%m%d-%H%M%S")
         batch = MAP_BACKUP_ROOT / f"wifi-pull-{ts}"
         pulled = _pull_many_parallel(tracking, batch, job, 0, 98, max_concurrency=10)
+        if not pulled:
+            raise RuntimeError(f"Wi-Fi 备份失败：0 / {len(tracking)} 台拉取成功。")
         job.update(f"Wi-Fi 并发备份完成：成功 {len(pulled)} / {len(tracking)} 台。", 100, f"备份结束 ({len(pulled)}/{len(tracking)})")
 
     return _start_pc_map_job("pull", work)
@@ -976,6 +988,8 @@ def start_pc_push(map_dir_str: str, target: str) -> dict:
 
     def work(job: PcMapJob):
         ok = _push_many_parallel(targets, map_dir, meta["map_id"], job, 5, 98, max_concurrency=10)
+        if ok == 0:
+            raise RuntimeError(f"Wi-Fi 灌图失败：0 / {len(targets)} 台设备成功。")
         job.update(f"Wi-Fi 并发灌图完成：成功 {ok} / {len(targets)} 台。", 100, f"灌图结束 ({ok}/{len(targets)})")
 
     return _start_pc_map_job("push", work)
@@ -1012,7 +1026,7 @@ def start_map_sync(source: str, receiver: str) -> dict:
         return {"ok": False, "error": "地图源和接收端必须是不同的追踪器。"}
 
     with _lock:
-        if map_sync_active() or _service_job["busy"] or room_active():
+        if map_sync_active() or pc_map_active() or _service_job["busy"] or room_active():
             return {"ok": False, "error": "请等待当前操作结束。"}
         connected = devices()
         if not connected.get("mapSyncReady"):
@@ -1060,7 +1074,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in ("/", "/index.html"):
-            data = (HERE / "index.html").read_bytes()
+            index_file = HERE / "index.html"
+            if index_file.is_file():
+                data = index_file.read_bytes()
+            else:
+                data = (
+                    "<!doctype html><meta charset='utf-8'><title>UTK Hub</title>"
+                    "<body style='font-family:sans-serif;background:#0d131c;color:#eaf1fa;padding:24px'>"
+                    "<h2>UTK Hub 后台运行中</h2>"
+                    "<p>请运行 <code>UTK-Hub.exe</code> 使用图形界面，或访问 <a style='color:#65b7ff' href='/api/devices'>/api/devices</a>。</p>"
+                    "</body>"
+                ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
@@ -1098,8 +1122,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "no target"})
                 return
             with _lock:
-                if map_sync_active() or room_active():
-                    self._json(200, {"ok": False, "error": "请等待房间校准或地图分发结束。"})
+                if map_sync_active() or pc_map_active() or room_active():
+                    self._json(200, {"ok": False, "error": "请等待房间校准或地图拉取/灌入结束。"})
                     return
                 code, res = bridge("POST", f"/trackers/{target}/power-off")
             self._json(200 if code == 200 else 400, res)
@@ -1111,8 +1135,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         elif self.path == "/api/service/stop":
             with _lock:
-                if map_sync_active() or room_active():
-                    self._json(200, {"ok": False, "error": "请等待房间校准或地图分发结束。"})
+                if map_sync_active() or pc_map_active() or room_active():
+                    self._json(200, {"ok": False, "error": "请等待房间校准或地图拉取/灌入结束。"})
                     return
                 run_app("StopService")
             self._json(200, {"ok": True})
@@ -1135,7 +1159,7 @@ class Handler(BaseHTTPRequestHandler):
             if receivers and body.get("replace") is not True:
                 self._json(200, {"ok": False, "error": "需要确认覆盖接收端的地图。"})
                 return
-            self._json(200, start_mapbuild(ip, bool(body.get("resume")), receivers) if ip else {"ok": False, "error": "请选择地图源。"})
+            self._json(200, start_mapbuild(ip, bool(body.get("resume")), receivers, str(body.get("country", ""))) if ip else {"ok": False, "error": "请选择地图源。"})
         elif self.path == "/api/mapbuild/cancel":
             with _lock:
                 if room_active():

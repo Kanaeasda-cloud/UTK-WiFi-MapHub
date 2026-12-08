@@ -166,6 +166,8 @@ def latest_wh(ip: str) -> str | None:
                 continue
             if e.get("port") != 9005 or not e.get("payload_hex"):
                 continue
+            if str(e.get("peer", "")).split(":")[0] != ip:
+                continue
             if e.get("peer") != peer:
                 peer, stream = e.get("peer"), bytearray()
             stream.extend(bytes.fromhex(e["payload_hex"]))

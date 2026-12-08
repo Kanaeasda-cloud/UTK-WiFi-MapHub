@@ -55,9 +55,21 @@ async def pull_map_from_tracker(
     out_dir: Path,
     client_serial: str | None = None,
     progress=None,
-    timeout: float = 120.0,
+    timeout: float = 180.0,
 ) -> dict:
     """Pull general.db, map_<id>.db, kf_<id>.db from an online UTK over Wi-Fi."""
+    coro = _pull_map_from_tracker_impl(source_ip, out_dir, client_serial=client_serial, progress=progress)
+    if timeout and timeout > 0:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    return await coro
+
+
+async def _pull_map_from_tracker_impl(
+    source_ip: str,
+    out_dir: Path,
+    client_serial: str | None = None,
+    progress=None,
+) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     log = progress or (lambda msg: None)
     if not client_serial:
@@ -65,6 +77,8 @@ async def pull_map_from_tracker(
 
     r8054, w8054 = await asyncio.wait_for(asyncio.open_connection(source_ip, 8054), 10)
     r8053 = w8053 = None
+    keepalive_stop = asyncio.Event()
+    keepalive_task: asyncio.Task | None = None
     try:
         # 1. Hello on 8054
         hello = bytearray(128)
@@ -100,8 +114,6 @@ async def pull_map_from_tracker(
                         pass
                 return offer_num, rmsg
 
-        keepalive_stop = asyncio.Event()
-
         async def _keepalive_8054():
             try:
                 while not keepalive_stop.is_set():
@@ -111,8 +123,6 @@ async def pull_map_from_tracker(
                     await step_8054(b"")
             except (asyncio.CancelledError, OSError, asyncio.IncompleteReadError, TimeoutError):
                 pass
-
-        keepalive_task: asyncio.Task | None = None
 
         await step_8054(b"P61:5,0")
         await step_8054(b"P61:0,1")
@@ -323,10 +333,13 @@ async def pull_map_from_tracker(
         await step_8054(b"P61:3,1")
         await step_8054(b"P61:5,1")
 
-        # Verify SQLite integrity & read map_id/uuid
+        # Verify SQLite integrity on all three DBs & read map_id/uuid
         gen_path = out_dir / "general.db"
         con = sqlite3.connect(f"file:{gen_path}?mode=ro", uri=True)
         try:
+            chk = con.execute("PRAGMA integrity_check").fetchone()[0]
+            if chk != "ok":
+                raise RuntimeError(f"general.db 完整性校验失败: {chk}")
             row = con.execute("SELECT map_id FROM multimap_file LIMIT 1").fetchone()
             if row:
                 map_id = int(row[0])
@@ -336,11 +349,23 @@ async def pull_map_from_tracker(
         map_db = out_dir / f"map_{map_id}.db"
         mcon = sqlite3.connect(f"file:{map_db}?mode=ro", uri=True)
         try:
+            chk = mcon.execute("PRAGMA integrity_check").fetchone()[0]
+            if chk != "ok":
+                raise RuntimeError(f"map_{map_id}.db 完整性校验失败: {chk}")
             urow = mcon.execute("SELECT uuid_, create_sys_time_ FROM Map_main LIMIT 1").fetchone()
             kf_cnt = mcon.execute("SELECT count(*) FROM KeyFrame_main").fetchone()[0]
             mp_cnt = mcon.execute("SELECT count(*) FROM MapPoint_main").fetchone()[0]
         finally:
             mcon.close()
+
+        kf_db = out_dir / f"kf_{map_id}.db"
+        kcon = sqlite3.connect(f"file:{kf_db}?mode=ro", uri=True)
+        try:
+            chk = kcon.execute("PRAGMA integrity_check").fetchone()[0]
+            if chk != "ok":
+                raise RuntimeError(f"kf_{map_id}.db 完整性校验失败: {chk}")
+        finally:
+            kcon.close()
 
         manifest = {
             "source_ip": source_ip,
