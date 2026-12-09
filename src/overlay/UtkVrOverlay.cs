@@ -322,6 +322,20 @@ namespace UtkVrOverlay
             return path;
         }
 
+        static readonly string LogPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "UTK Hub", "overlay.log");
+
+        static void Log(string msg)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
+                File.AppendAllText(LogPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + msg + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
         static string WriteManifestFile()
         {
             string dir = AppDomain.CurrentDomain.BaseDirectory;
@@ -347,7 +361,7 @@ namespace UtkVrOverlay
                 "    }\n" +
                 "  }]\n" +
                 "}\n";
-            File.WriteAllText(manifestPath, json, Encoding.UTF8);
+            File.WriteAllText(manifestPath, json, new UTF8Encoding(false));
             return manifestPath;
         }
 
@@ -487,11 +501,21 @@ namespace UtkVrOverlay
 
         int RunOverlayCore()
         {
+            Log("UtkVrOverlay starting (PID=" + Process.GetCurrentProcess().Id + ")");
             PrepareOpenVrDllPath();
             EVRInitError err = EVRInitError.None;
-            OpenVR.Init(ref err, EVRApplicationType.VRApplication_Overlay);
+            // Retry OpenVR.Init during SteamVR cold boot (up to 15 seconds)
+            for (int attempt = 0; attempt < 15; attempt++)
+            {
+                err = EVRInitError.None;
+                OpenVR.Init(ref err, EVRApplicationType.VRApplication_Overlay);
+                if (err == EVRInitError.None) break;
+                Log("OpenVR.Init attempt " + (attempt + 1) + " failed: " + err);
+                Thread.Sleep(1000);
+            }
             if (err != EVRInitError.None)
             {
+                Log("OpenVR Init permanently failed: " + err);
                 Console.WriteLine("SteamVR 未运行或 OpenVR 初始化失败: " + err);
                 return 2;
             }
@@ -505,11 +529,26 @@ namespace UtkVrOverlay
                     autoLaunchEnabled = OpenVR.Applications.GetApplicationAutoLaunch(AppKey);
                 }
 
-                var ov = OpenVR.Overlay;
-                if (ov == null) { Console.WriteLine("IVROverlay unavailable."); return 3; }
-
-                var oerr = ov.CreateDashboardOverlay(OverlayKey, "UTK 无线图枢", ref overlayHandle, ref thumbHandle);
-                if (oerr != EVROverlayError.None) { Console.WriteLine("CreateDashboardOverlay failed: " + oerr); return 4; }
+                CVROverlay ov = null;
+                EVROverlayError oerr = EVROverlayError.UnknownOverlay;
+                // Retry CreateDashboardOverlay while vrdashboard/vrcompositor finishes booting
+                for (int attempt = 0; attempt < 12; attempt++)
+                {
+                    ov = OpenVR.Overlay;
+                    if (ov != null)
+                    {
+                        oerr = ov.CreateDashboardOverlay(OverlayKey, "UTK 无线图枢", ref overlayHandle, ref thumbHandle);
+                        if (oerr == EVROverlayError.None) break;
+                    }
+                    Log("CreateDashboardOverlay attempt " + (attempt + 1) + " failed: " + oerr);
+                    Thread.Sleep(500);
+                }
+                if (ov == null || oerr != EVROverlayError.None)
+                {
+                    Log("CreateDashboardOverlay permanently failed: " + oerr);
+                    Console.WriteLine("CreateDashboardOverlay failed: " + oerr);
+                    return 4;
+                }
 
                 ov.SetOverlayWidthInMeters(overlayHandle, 2.6f);
                 ov.SetOverlayInputMethod(overlayHandle, VROverlayInputMethod.Mouse);
@@ -519,11 +558,7 @@ namespace UtkVrOverlay
                 ov.SetOverlayTextureBounds(overlayHandle, ref bounds);
                 ov.SetOverlayFromFile(thumbHandle, iconPath);
                 bool d3dOk = d3dTex.Init(W, H);
-                if (!d3dOk)
-                {
-                    pinA = GCHandle.Alloc(rgbaBufA, GCHandleType.Pinned);
-                    pinB = GCHandle.Alloc(rgbaBufB, GCHandleType.Pinned);
-                }
+                Log("Dashboard overlay created (handle=" + overlayHandle + ", d3d11=" + d3dOk + ")");
 
                 // Load saved space calibration profile as standby only (NEVER auto-overwrite active driver on open -> zero jump!)
                 SE3 savedW, savedM;
@@ -532,6 +567,19 @@ namespace UtkVrOverlay
                     cal.LoadProfile(savedW, savedM);
                     appliedWorldTransform = savedW;
                     hasSavedProfile = true;
+                }
+
+                // Pre-discover devices & push initial frame immediately so SteamVR Dashboard never opens an empty overlay!
+                try
+                {
+                    DiscoverDevices();
+                    RenderUi(clock.Elapsed.TotalSeconds);
+                    PushCanvasToOverlay(ov);
+                    dirty = false;
+                }
+                catch (Exception ex)
+                {
+                    Log("Initial frame render failed: " + ex);
                 }
 
                 // Start background hub poller thread
@@ -596,13 +644,20 @@ namespace UtkVrOverlay
                         }
                     }
 
-                    // 5. Render dashboard UI only when visible, throttled to prevent SetOverlayRaw flicker
+                    // 5. Render dashboard UI only when visible, throttled to prevent flicker
                     double minInterval = handCalActive ? 0.12 : 0.10;
                     bool periodicRefresh = (now - lastRedraw > (handCalActive ? 0.25 : 1.0));
                     if (ov.IsOverlayVisible(overlayHandle) && ((dirty && now - lastRedraw >= minInterval) || periodicRefresh))
                     {
-                        RenderUi(now);
-                        PushCanvasToOverlay(ov);
+                        try
+                        {
+                            RenderUi(now);
+                            PushCanvasToOverlay(ov);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log("Render/Push frame exception: " + ex);
+                        }
                         lastRedraw = now;
                         dirty = false;
                     }
@@ -1247,11 +1302,15 @@ namespace UtkVrOverlay
                     eType = ETextureType.DirectX,
                     eColorSpace = EColorSpace.Gamma
                 };
-                ov.SetOverlayTexture(overlayHandle, ref vrTex);
-                return;
+                var terr = ov.SetOverlayTexture(overlayHandle, ref vrTex);
+                if (terr == EVROverlayError.None) return;
+                Log("SetOverlayTexture(D3D11) returned " + terr + " -> falling back to SetOverlayRaw");
+                d3dTex.Dispose();
             }
 
-            // Fallback: double-buffered SetOverlayRaw
+            // Fallback: double-buffered SetOverlayRaw (lazy-allocate pinned buffers)
+            if (!pinA.IsAllocated) pinA = GCHandle.Alloc(rgbaBufA, GCHandleType.Pinned);
+            if (!pinB.IsAllocated) pinB = GCHandle.Alloc(rgbaBufB, GCHandleType.Pinned);
             byte[] dst = useBufA ? rgbaBufA : rgbaBufB;
             IntPtr ptr = useBufA ? pinA.AddrOfPinnedObject() : pinB.AddrOfPinnedObject();
             useBufA = !useBufA;
@@ -1270,7 +1329,8 @@ namespace UtkVrOverlay
             }
             finally { canvas.UnlockBits(data); }
 
-            ov.SetOverlayRaw(overlayHandle, ptr, W, H, 4);
+            var rerr = ov.SetOverlayRaw(overlayHandle, ptr, W, H, 4);
+            if (rerr != EVROverlayError.None) Log("SetOverlayRaw returned " + rerr);
         }
 
         static GraphicsPath RoundedPath(Rectangle r, int rad)
@@ -1306,6 +1366,10 @@ namespace UtkVrOverlay
         [STAThread]
         static int Main(string[] args)
         {
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+            {
+                Log("UNHANDLED EXCEPTION: " + e.ExceptionObject);
+            };
             if (args.Length > 0)
             {
                 string cmd = args[0].ToLowerInvariant();
@@ -1313,7 +1377,15 @@ namespace UtkVrOverlay
                 if (cmd == "--register") return RegisterManifest(true);
                 if (cmd == "--unregister") return RegisterManifest(false);
             }
-            return new OverlayApp().RunOverlay();
+            try
+            {
+                return new OverlayApp().RunOverlay();
+            }
+            catch (Exception ex)
+            {
+                Log("FATAL in RunOverlay: " + ex);
+                return 99;
+            }
         }
     }
 }
