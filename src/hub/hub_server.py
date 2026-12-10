@@ -474,7 +474,7 @@ def devices() -> dict:
             "positionValid": nib == 2 and age < 6000,
             "last": d.get("LastCommand") or "",
             "lastText": describe_message(str(d.get("LastCommand") or "")),
-            "shaking": bool(motion and motion.shaking(str(d.get("IP")))),
+            "shaking": bool(d.get("Shaking")) or bool(motion and motion.shaking(str(d.get("IP")))),
         })
     rows.sort(key=lambda r: r["serial"] or r["ip"] or "")
     return {
