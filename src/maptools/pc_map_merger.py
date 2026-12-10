@@ -461,91 +461,49 @@ def merge_same_origin_maps(
         existing_mps = set(mp_state.keys())
         good_mp_count = sum(1 for v in mp_state.values() if not v["mbBad"])
 
-        # Track per-MapPoint multi-tracker accumulators for confidence-weighted fusion
+        # Track per-MapPoint multi-tracker observations for consensus clustering & confidence-weighted fusion
         mp_accum: dict[tuple[int, int], dict] = {}
         spatial_grid: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
         for k, rec in mp_state.items():
             w = _mp_weight(rec["nObs"], rec["mnFound"], rec["mnVisible"], rec["mbMono"])
+            obs_list = []
+            if not rec["mbBad"] and rec["pos"] is not None:
+                obs_list.append((w, rec["pos"], rec["normal"], rec["desc"], rec["nObs"], rec["mnFound"], rec["mnVisible"]))
             mp_accum[k] = {
-                "w_sum": w if not rec["mbBad"] else 0.0,
-                "pos_sum": [rec["pos"][0] * w, rec["pos"][1] * w, rec["pos"][2] * w] if (rec["pos"] and not rec["mbBad"]) else None,
-                "nrm_sum": [rec["normal"][0] * w, rec["normal"][1] * w, rec["normal"][2] * w] if (rec["normal"] and not rec["mbBad"]) else None,
+                "obs": obs_list,
                 "good_votes": 0 if rec["mbBad"] else 1,
                 "bad_votes": 1 if rec["mbBad"] else 0,
-                "best_w": w,
-                "best_pos": rec["pos"],
-                "best_nrm": rec["normal"],
-                "found_max": rec["mnFound"],
-                "vis_max": rec["mnVisible"],
-                "nobs_max": rec["nObs"],
-                "fused": False,
+                "found_max": rec["mnFound"] if not rec["mbBad"] else 0,
+                "vis_max": rec["mnVisible"] if not rec["mbBad"] else 0,
+                "nobs_max": rec["nObs"] if not rec["mbBad"] else 0,
+                "dirty": False,
                 "severe_conflict": False,
             }
             if not rec["mbBad"] and rec["pos"] is not None:
                 spatial_grid.setdefault(_grid_key(rec["pos"]), []).append(k)
 
         def _fuse_into_existing(target_key: tuple[int, int], src_rec: dict, is_shared_id: bool) -> str:
-            """Fuse a donor observation into an existing MapPoint.
+            """Record a donor observation into an existing MapPoint for multi-tracker consensus fusion.
 
-            Returns: 'fused', 'kept_best', 'severe_conflict', 'bad_vote', or 'noop'.
+            Returns: 'fused', 'bad_vote', or 'noop'.
             """
             acc = mp_accum[target_key]
-            tgt = mp_state[target_key]
             if src_rec["mbBad"]:
                 acc["bad_votes"] += 1
                 return "bad_vote"
 
             acc["good_votes"] += 1
             src_pos = src_rec["pos"]
-            tgt_pos = tgt["pos"]
-            src_w = _mp_weight(src_rec["nObs"], src_rec["mnFound"], src_rec["mnVisible"], src_rec["mbMono"])
-
-            if src_pos is None or tgt_pos is None:
+            if src_pos is None:
                 return "noop"
 
-            dist = _dist3(src_pos, tgt_pos)
-            ham = (src_rec["desc"] ^ tgt["desc"]).bit_count() if (src_rec["desc"] is not None and tgt["desc"] is not None) else 0
-
-            if dist <= SHARED_MP_FUSE_DIST_M and ham <= SHARED_MP_MAX_HAMMING:
-                # Mutually confirmed within 4.5 cm & compatible ORB descriptor -> confidence-weighted fuse!
-                if acc["pos_sum"] is None:
-                    acc["pos_sum"] = [src_pos[0] * src_w, src_pos[1] * src_w, src_pos[2] * src_w]
-                    acc["w_sum"] = src_w
-                else:
-                    acc["pos_sum"][0] += src_pos[0] * src_w
-                    acc["pos_sum"][1] += src_pos[1] * src_w
-                    acc["pos_sum"][2] += src_pos[2] * src_w
-                    acc["w_sum"] += src_w
-                if src_rec["normal"] is not None:
-                    if acc["nrm_sum"] is None:
-                        acc["nrm_sum"] = [src_rec["normal"][0] * src_w, src_rec["normal"][1] * src_w, src_rec["normal"][2] * src_w]
-                    else:
-                        acc["nrm_sum"][0] += src_rec["normal"][0] * src_w
-                        acc["nrm_sum"][1] += src_rec["normal"][1] * src_w
-                        acc["nrm_sum"][2] += src_rec["normal"][2] * src_w
-                acc["found_max"] = max(acc["found_max"], src_rec["mnFound"])
-                acc["vis_max"] = max(acc["vis_max"], src_rec["mnVisible"])
-                acc["nobs_max"] = max(acc["nobs_max"], src_rec["nObs"])
-                acc["fused"] = True
-                return "fused"
-
-            if dist > SHARED_MP_OUTLIER_DIST_M:
-                # Significant local BA divergence (> 15 cm): DO NOT average into mid-air!
-                if is_shared_id and dist > SHARED_MP_SEVERE_DIST_M and max(tgt["nObs"], src_rec["nObs"]) <= 4:
-                    acc["severe_conflict"] = True
-                    return "severe_conflict"
-                if src_w > acc["best_w"] * 1.35:
-                    acc["best_w"] = src_w
-                    acc["best_pos"] = src_pos
-                    acc["best_nrm"] = src_rec["normal"]
-                    acc["pos_sum"] = [src_pos[0] * src_w, src_pos[1] * src_w, src_pos[2] * src_w]
-                    acc["w_sum"] = src_w
-                    if src_rec["normal"] is not None:
-                        acc["nrm_sum"] = [src_rec["normal"][0] * src_w, src_rec["normal"][1] * src_w, src_rec["normal"][2] * src_w]
-                    acc["fused"] = True
-                return "kept_best"
-
-            return "noop"
+            src_w = _mp_weight(src_rec["nObs"], src_rec["mnFound"], src_rec["mnVisible"], src_rec["mbMono"])
+            acc["obs"].append((src_w, src_pos, src_rec["normal"], src_rec["desc"], src_rec["nObs"], src_rec["mnFound"], src_rec["mnVisible"]))
+            acc["found_max"] = max(acc["found_max"], src_rec["mnFound"])
+            acc["vis_max"] = max(acc["vis_max"], src_rec["mnVisible"])
+            acc["nobs_max"] = max(acc["nobs_max"], src_rec["nObs"])
+            acc["dirty"] = True
+            return "fused"
 
         for donor in compatible[1:]:
             log(f"正在交叉验证并融合 {donor['dir'].name}（{donor['good_kfs']} 关键帧 / {donor['good_mps']} 地图点）…")
@@ -707,19 +665,15 @@ def merge_same_origin_maps(
                     existing_mps.add(key)
                     mp_state[key] = drec
                     w = _mp_weight(drec["nObs"], drec["mnFound"], drec["mnVisible"], drec["mbMono"])
+                    obs_init = [(w, drec["pos"], drec["normal"], drec["desc"], drec["nObs"], drec["mnFound"], drec["mnVisible"])] if drec["pos"] else []
                     mp_accum[key] = {
-                        "w_sum": w,
-                        "pos_sum": [drec["pos"][0] * w, drec["pos"][1] * w, drec["pos"][2] * w] if drec["pos"] else None,
-                        "nrm_sum": [drec["normal"][0] * w, drec["normal"][1] * w, drec["normal"][2] * w] if drec["normal"] else None,
+                        "obs": obs_init,
                         "good_votes": 1,
                         "bad_votes": 0,
-                        "best_w": w,
-                        "best_pos": drec["pos"],
-                        "best_nrm": drec["normal"],
                         "found_max": drec["mnFound"],
                         "vis_max": drec["mnVisible"],
                         "nobs_max": drec["nObs"],
-                        "fused": False,
+                        "dirty": False,
                         "severe_conflict": False,
                     }
                     if drec["pos"] is not None:
@@ -731,13 +685,13 @@ def merge_same_origin_maps(
                 m_src.close()
                 k_src.close()
 
-        # 3. Write back fused 3D positions, re-normalized normals, boosted confidence & majority-bad pruning
+        # 3. Multi-tracker consensus clustering: fuse inliers, revive base-bad points confirmed by healthy donors,
+        #    and prune majority-bad or severe low-obs BA-conflict outliers!
+        revived_mps = 0
         for (dev_id, mp_id), acc in mp_accum.items():
             rec = mp_state[(dev_id, mp_id)]
-            # Majority-bad pruning or severe low-obs conflict pruning
-            if (acc["bad_votes"] > acc["good_votes"] and not rec["mbBad"]) or (
-                acc["severe_conflict"] and acc["good_votes"] <= 2 and not rec["mbBad"]
-            ):
+            # Majority-bad pruning
+            if acc["bad_votes"] > acc["good_votes"] and not rec["mbBad"]:
                 m_dst.execute(
                     "UPDATE MapPoint_main SET mbBad=1 WHERE deviceId=? AND mnId=?",
                     (dev_id, mp_id),
@@ -746,26 +700,73 @@ def merge_same_origin_maps(
                 pruned_unstable_mps += 1
                 continue
 
-            if not acc["fused"]:
+            if not acc["dirty"] or not acc["obs"]:
                 continue
 
-            if acc["pos_sum"] is not None and acc["w_sum"] > 0:
-                fx = acc["pos_sum"][0] / acc["w_sum"]
-                fy = acc["pos_sum"][1] / acc["w_sum"]
-                fz = acc["pos_sum"][2] / acc["w_sum"]
+            obs = acc["obs"]
+            # Find highest-support consensus cluster (within SHARED_MP_FUSE_DIST_M & ORB Hamming <= SHARED_MP_MAX_HAMMING)
+            best_cluster: list[int] = []
+            best_cluster_w = -1.0
+            for i, oi in enumerate(obs):
+                cl = [i]
+                cw = oi[0]
+                for j, oj in enumerate(obs):
+                    if i == j:
+                        continue
+                    if _dist3(oi[1], oj[1]) <= SHARED_MP_FUSE_DIST_M:
+                        if oi[3] is None or oj[3] is None or (oi[3] ^ oj[3]).bit_count() <= SHARED_MP_MAX_HAMMING:
+                            cl.append(j)
+                            cw += oj[0]
+                if len(cl) > len(best_cluster) or (len(cl) == len(best_cluster) and cw > best_cluster_w):
+                    best_cluster = cl
+                    best_cluster_w = cw
+
+            # Check severe 2-tracker low-obs conflict (> 50 cm apart, no consensus)
+            if len(obs) == 2 and len(best_cluster) == 1:
+                d01 = _dist3(obs[0][1], obs[1][1])
+                if d01 > SHARED_MP_SEVERE_DIST_M and max(obs[0][4], obs[1][4]) <= 4:
+                    if not rec["mbBad"]:
+                        m_dst.execute(
+                            "UPDATE MapPoint_main SET mbBad=1 WHERE deviceId=? AND mnId=?",
+                            (dev_id, mp_id),
+                        )
+                        rec["mbBad"] = 1
+                        pruned_unstable_mps += 1
+                    continue
+
+            # Fuse consensus cluster via confidence-weighted average
+            w_sum = 0.0
+            px = py = pz = 0.0
+            nx = ny = nz = 0.0
+            nrm_w = 0.0
+            for idx in best_cluster:
+                wi, pi, ni, _di, _no, _nf, _nv = obs[idx]
+                w_sum += wi
+                px += pi[0] * wi
+                py += pi[1] * wi
+                pz += pi[2] * wi
+                if ni is not None:
+                    nrm_w += wi
+                    nx += ni[0] * wi
+                    ny += ni[1] * wi
+                    nz += ni[2] * wi
+
+            if w_sum > 0:
                 m_dst.execute(
                     "UPDATE MapPoint_mat SET data=? WHERE deviceId=? AND mnId=? AND name='mWorldPos'",
-                    (struct.pack("<3f", fx, fy, fz), dev_id, mp_id),
+                    (struct.pack("<3f", px / w_sum, py / w_sum, pz / w_sum), dev_id, mp_id),
                 )
-            if acc["nrm_sum"] is not None and acc["w_sum"] > 0:
-                nrm = _normalize3((acc["nrm_sum"][0], acc["nrm_sum"][1], acc["nrm_sum"][2]))
+            if nrm_w > 0:
+                nrm = _normalize3((nx, ny, nz))
                 if nrm is not None:
                     m_dst.execute(
                         "UPDATE MapPoint_mat SET data=? WHERE deviceId=? AND mnId=? AND name='mNormalVector'",
                         (struct.pack("<3f", nrm[0], nrm[1], nrm[2]), dev_id, mp_id),
                     )
-            # Multi-tracker confirmation boosts mnFound/mnVisible gently without distorting ratio
-            confirm_bonus = min(acc["good_votes"] - 1, 4)
+            if rec["mbBad"] and acc["good_votes"] > acc["bad_votes"]:
+                revived_mps += 1
+                rec["mbBad"] = 0
+            confirm_bonus = min(max(0, len(best_cluster) - 1), 4)
             new_found = max(rec["mnFound"], acc["found_max"]) + confirm_bonus * 10
             new_vis = max(rec["mnVisible"], acc["vis_max"], new_found)
             new_nobs = max(rec["nObs"], acc["nobs_max"])
@@ -805,10 +806,10 @@ def merge_same_origin_maps(
         new_uuid = int.from_bytes(os.urandom(8), "little")
         m_dst.execute("UPDATE Map_main SET uuid_=?", (str(new_uuid),))
 
-        # Commit all three DBs
-        g_dst.commit()
-        m_dst.commit()
-        k_dst.commit()
+        # Commit and optimize all three DBs
+        for con in (g_dst, m_dst, k_dst):
+            con.execute("PRAGMA optimize")
+            con.commit()
 
         # Run SQLite integrity checks
         for name, con in (("general.db", g_dst), (f"map_{map_id}.db", m_dst), (f"kf_{map_id}.db", k_dst)):
@@ -843,7 +844,7 @@ def merge_same_origin_maps(
     result = {
         "map_id": map_id,
         "uuid": str(new_uuid),
-        "merger_version": "2.0-confidence-fusion",
+        "merger_version": "2.1-consensus-fusion",
         "merged_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "base_dir": str(base["dir"]),
         "sources_merged": sources_actually_merged,
@@ -853,6 +854,7 @@ def merge_same_origin_maps(
         "added_mappoints": added_mps_total,
         "fused_shared_mappoints": fused_shared_mps,
         "deduped_geom_mappoints": deduped_geom_mps,
+        "revived_mappoints": revived_mps,
         "pruned_unstable_mappoints": pruned_unstable_mps,
         "multi_tracker_confirmed_mappoints": confirmed_multi,
         "repaired_kf_parents": integrity_stats["repaired_kf_parents"],
