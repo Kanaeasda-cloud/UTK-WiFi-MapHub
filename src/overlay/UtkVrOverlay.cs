@@ -295,27 +295,54 @@ namespace UtkVrOverlay
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.Transparent);
-                using (var bg = new LinearGradientBrush(new Rectangle(8, 8, 240, 240), Color.FromArgb(24, 54, 92), Color.FromArgb(14, 24, 38), 45f))
-                using (var p = RoundedPath(new Rectangle(8, 8, 240, 240), 46))
+
+                // High-brightness luminous blue-cyan backdrop so the icon pops clearly on SteamVR's dark dashboard bar
+                var cardRc = new Rectangle(8, 8, 240, 240);
+                using (var bg = new LinearGradientBrush(cardRc, Color.FromArgb(62, 168, 255), Color.FromArgb(24, 86, 178), 45f))
+                using (var p = RoundedPath(cardRc, 48))
                 {
                     g.FillPath(bg, p);
-                    using (var pen = new Pen(Accent, 6f)) g.DrawPath(pen, p);
+                    // Subtle top specular sheen for extra perceived luminance in VR
+                    using (var sheen = new LinearGradientBrush(new Rectangle(8, 8, 240, 120), Color.FromArgb(72, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f))
+                        g.FillPath(sheen, p);
+                    // Crisp bright cyan-white outer rim
+                    using (var pen = new Pen(Color.FromArgb(220, 246, 255), 7f)) g.DrawPath(pen, p);
                 }
-                // Stylized UTK pentagon + dual lenses + Wi-Fi arcs
+
+                // Stylized UTK pentagon with soft luminous halo + pure-white foreground stroke
                 PointF[] poly =
                 {
-                    new PointF(128, 46), new PointF(204, 114), new PointF(182, 198),
-                    new PointF(74, 198), new PointF(52, 114)
+                    new PointF(128, 44), new PointF(206, 112), new PointF(184, 200),
+                    new PointF(72, 200), new PointF(50, 112)
                 };
-                using (var pen = new Pen(Accent, 10f)) { pen.LineJoin = LineJoin.Round; g.DrawPolygon(pen, poly); }
-                using (var b = new SolidBrush(Ok))
+                using (var fill = new SolidBrush(Color.FromArgb(52, 10, 32, 72))) g.FillPolygon(fill, poly);
+                using (var halo = new Pen(Color.FromArgb(110, 160, 245, 255), 18f)) { halo.LineJoin = LineJoin.Round; g.DrawPolygon(halo, poly); }
+                using (var pen = new Pen(Color.White, 10f)) { pen.LineJoin = LineJoin.Round; g.DrawPolygon(pen, poly); }
+
+                // Bright luminous dual-camera lenses with white specular catchlights
+                using (var glow = new SolidBrush(Color.FromArgb(110, 130, 255, 205)))
                 {
-                    g.FillEllipse(b, 86, 114, 26, 26);
-                    g.FillEllipse(b, 144, 114, 26, 26);
+                    g.FillEllipse(glow, 78, 106, 42, 42);
+                    g.FillEllipse(glow, 136, 106, 42, 42);
                 }
-                using (var pen = new Pen(Text, 7f))
+                using (var b = new SolidBrush(Color.FromArgb(128, 255, 198)))
                 {
-                    g.DrawArc(pen, 96, 152, 64, 32, 200, 140);
+                    g.FillEllipse(b, 84, 112, 30, 30);
+                    g.FillEllipse(b, 142, 112, 30, 30);
+                }
+                using (var spec = new SolidBrush(Color.White))
+                {
+                    g.FillEllipse(spec, 91, 118, 9, 9);
+                    g.FillEllipse(spec, 149, 118, 9, 9);
+                }
+
+                // High-contrast pure-white Wi-Fi arcs
+                using (var pen = new Pen(Color.White, 8f))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawArc(pen, 94, 152, 68, 34, 202, 136);
+                    g.DrawArc(pen, 108, 166, 40, 20, 202, 136);
                 }
                 bmp.Save(path, ImageFormat.Png);
             }
