@@ -1,8 +1,16 @@
-"""Standalone PC Wi-Fi map puller (ports 8053/8054).
+"""Standalone PC Wi-Fi map puller (ports 8053/8054) — v2 High-Reliability Extractor.
 
 Connects as a native UTK client to any online UTK tracker (in normal ATM21 host mode)
 and downloads its current map (general.db, map_<id>.db, kf_<id>.db) over Wi-Fi —
 without USB, without interrupting the tracker's tracking mode, and without VIVE Hub.
+
+v2 improvements (calibrated from real multi-tracker pull logs):
+  - Automatic retry (up to 3 attempts with backoff & fresh random client_serial) to
+    recover from transient 8054 offer timeouts or mid-transfer Wi-Fi drops
+  - Best-effort P61:5,1 session teardown on failure so the tracker releases its 8054 slot
+  - Longer offer patience (15s initial, 30s per-file) + TCP_NODELAY + 2 MB SO_RCVBUF
+  - Streaming on-the-fly SHA-256 during download (avoids re-reading 96+ MB kf_*.db)
+  - Clean empty-directory removal on total failure (no empty junk folders left behind)
 """
 
 from __future__ import annotations
@@ -12,7 +20,11 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import shutil
+import socket
 import sqlite3
 import struct
 import time
@@ -29,6 +41,19 @@ def xor_bytes(data: bytes, key: int) -> bytes:
         return data
     table = bytes(i ^ key for i in range(256))
     return data.translate(table)
+
+
+def _tune_tcp_writer(writer: asyncio.StreamWriter, rcvbuf: int = 0) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if rcvbuf > 0:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    except OSError:
+        pass
 
 
 async def close_writer(writer: asyncio.StreamWriter | None) -> None:
@@ -50,35 +75,77 @@ def build_8054_client(msg: bytes = b"") -> bytes:
     return bytes(pkt)
 
 
+def _make_client_serial() -> str:
+    rnd = int.from_bytes(os.urandom(4), "little") % 10000000
+    return f"FA99P{rnd:07d}"
+
+
 async def pull_map_from_tracker(
     source_ip: str,
     out_dir: Path,
     client_serial: str | None = None,
     progress=None,
-    timeout: float = 180.0,
+    timeout: float = 210.0,
+    max_attempts: int = 3,
 ) -> dict:
-    """Pull general.db, map_<id>.db, kf_<id>.db from an online UTK over Wi-Fi."""
-    coro = _pull_map_from_tracker_impl(source_ip, out_dir, client_serial=client_serial, progress=progress)
-    if timeout and timeout > 0:
-        return await asyncio.wait_for(coro, timeout=timeout)
-    return await coro
+    """Pull general.db, map_<id>.db, kf_<id>.db from an online UTK over Wi-Fi with automatic retry."""
+    log = progress or (lambda msg: None)
+    deadline = time.monotonic() + timeout if (timeout and timeout > 0) else None
+    last_exc: Exception | None = None
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        rem = (deadline - time.monotonic()) if deadline is not None else 180.0
+        if rem < 15.0:
+            break
+        ser = client_serial if (attempt == 1 and client_serial) else _make_client_serial()
+        attempt_timeout = min(rem, 95.0) if attempt < max_attempts else rem
+        try:
+            if attempt > 1:
+                log(f"{source_ip} 第 {attempt}/{max_attempts} 次重试拉取…")
+            return await asyncio.wait_for(
+                _pull_map_from_tracker_impl(source_ip, out_dir, client_serial=ser, progress=log),
+                timeout=attempt_timeout,
+            )
+        except asyncio.CancelledError:
+            _cleanup_empty_dir(out_dir)
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_attempts:
+                backoff = 1.5 * attempt
+                log(f"{source_ip} 第 {attempt} 次拉取异常（{exc}），{backoff:.1f}s 后重试…")
+                await asyncio.sleep(backoff)
+
+    _cleanup_empty_dir(out_dir)
+    raise RuntimeError(f"{source_ip} 拉取失败（已重试 {max_attempts} 次）: {last_exc}") from last_exc
+
+
+def _cleanup_empty_dir(out_dir: Path) -> None:
+    try:
+        if out_dir.is_dir():
+            for tmp in out_dir.glob(".tmp_file_*"):
+                tmp.unlink(missing_ok=True)
+            if not any(out_dir.iterdir()):
+                out_dir.rmdir()
+    except OSError:
+        pass
 
 
 async def _pull_map_from_tracker_impl(
     source_ip: str,
     out_dir: Path,
-    client_serial: str | None = None,
+    client_serial: str,
     progress=None,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     log = progress or (lambda msg: None)
-    if not client_serial:
-        client_serial = f"FA99P{int(time.time()) % 10000000:07d}"
 
     r8054, w8054 = await asyncio.wait_for(asyncio.open_connection(source_ip, 8054), 10)
+    _tune_tcp_writer(w8054)
     r8053 = w8053 = None
     keepalive_stop = asyncio.Event()
     keepalive_task: asyncio.Task | None = None
+    handshake_ok = False
     try:
         # 1. Hello on 8054
         hello = bytearray(128)
@@ -90,6 +157,7 @@ async def _pull_map_from_tracker_impl(
         ack = await asyncio.wait_for(r8054.readexactly(128), 10)
         if struct.unpack_from("<H", ack, 0)[0] != 0xB9D7:
             raise RuntimeError("8054 握手失败：响应魔数不匹配。")
+        handshake_ok = True
 
         lock_8054 = asyncio.Lock()
         latest_offer = 0
@@ -127,10 +195,10 @@ async def _pull_map_from_tracker_impl(
         await step_8054(b"P61:5,0")
         await step_8054(b"P61:0,1")
 
-        # Wait until host offers its first file ID (ASCII decimal integer in resp[4:20])
+        # Wait up to 15s until host offers its first file ID (ASCII decimal integer in resp[4:20])
         host_uuid = None
         offer = 0
-        for _ in range(25):
+        for _ in range(75):
             offer, rmsg = await step_8054(b"")
             if rmsg.startswith(b"P82:1:") and len(rmsg) >= 14:
                 host_uuid = struct.unpack_from("<Q", rmsg, 6)[0]
@@ -144,9 +212,10 @@ async def _pull_map_from_tracker_impl(
 
         log(f"已连接 {source_ip}，开始握手…")
         r8053, w8053 = await asyncio.wait_for(asyncio.open_connection(source_ip, 8053), 10)
+        _tune_tcp_writer(w8053, rcvbuf=2 * 1024 * 1024)
         uid = 0
 
-        async def download_file(file_num: int, dest_path: Path | None = None) -> tuple[str, bytes | None, int]:
+        async def download_file(file_num: int, dest_path: Path | None = None) -> tuple[str, bytes | None, int, str]:
             nonlocal uid
             uid += 1
             req = bytearray(128)
@@ -168,6 +237,7 @@ async def _pull_map_from_tracker_impl(
             log(f"  [8053] #{file_num} <- {remote_path} ({size:,} B)")
 
             crc = 0
+            sha = hashlib.sha256()
             remaining = size
             buf = bytearray() if dest_path is None else None
             fh = dest_path.open("wb") if dest_path is not None else None
@@ -178,6 +248,7 @@ async def _pull_map_from_tracker_impl(
                         raise EOFError(f"下载 {remote_path} 中途断开")
                     plain = xor_bytes(chunk, xkey)
                     crc = zlib.crc32(plain, crc)
+                    sha.update(plain)
                     if fh is not None:
                         fh.write(plain)
                     else:
@@ -199,7 +270,7 @@ async def _pull_map_from_tracker_impl(
             struct.pack_into("<HHB", ack24, 0, 0xA8C6, uid, 24)
             w8053.write(ack24)
             await w8053.drain()
-            return remote_path, (bytes(buf) if buf is not None else None), size
+            return remote_path, (bytes(buf) if buf is not None else None), size, sha.hexdigest()
 
         async def upload_file(remote_path: str, payload: bytes) -> None:
             nonlocal uid
@@ -233,7 +304,7 @@ async def _pull_map_from_tracker_impl(
 
         # Send a different dummy UUID so host always transfers full map
         dummy_uuid = ((host_uuid or 0) ^ 0x55AA55AA55AA55AA) & 0xFFFFFFFFFFFFFFFF
-        for _ in range(20):
+        for _ in range(40):
             offer, rmsg = await step_8054(b"P82:1:" + struct.pack("<Q", dummy_uuid))
             if offer >= base_file + 1:
                 break
@@ -271,7 +342,7 @@ async def _pull_map_from_tracker_impl(
 
         async def wait_offer(target_file_num: int) -> None:
             nonlocal offer, map_id
-            for _ in range(60):
+            for _ in range(120):
                 if max(offer, latest_offer) >= target_file_num:
                     offer = max(offer, latest_offer)
                     if latest_map_id is not None:
@@ -286,15 +357,13 @@ async def _pull_map_from_tracker_impl(
                 await asyncio.sleep(0.25)
             raise TimeoutError(f"等待文件 #{target_file_num} 超时（当前 offer={max(offer, latest_offer)}）")
 
-        import re
         saved_files = {}
         total_bytes = 0
         file_num = base_file + 2
-        while file_num <= base_file + 16:
+        while file_num <= base_file + 18:
             await wait_offer(file_num)
-            # Peek remote_path by streaming into a temporary file, then rename if it's a DB/gravity
             tmp_dest = out_dir / f".tmp_file_{file_num}"
-            remote_path, _, sz = await download_file(file_num, tmp_dest)
+            remote_path, _, sz, sha_hex = await download_file(file_num, tmp_dest)
             base = remote_path.rsplit("/", 1)[-1]
             m = re.search(r"(general\.db|(?:map|kf)_\d+\.db)$", base)
             if m:
@@ -306,7 +375,7 @@ async def _pull_map_from_tracker_impl(
                 total_bytes += sz
                 saved_files[clean_name] = {
                     "bytes": sz,
-                    "sha256": hashlib.sha256(final_dest.read_bytes()).hexdigest(),
+                    "sha256": sha_hex,
                 }
                 log(f"已拉取 {clean_name} ({sz / (1024 * 1024):.1f} MB)")
             elif "gravity_info" in base and not base.endswith(".json"):
@@ -332,6 +401,7 @@ async def _pull_map_from_tracker_impl(
             await asyncio.gather(keepalive_task, return_exceptions=True)
         await step_8054(b"P61:3,1")
         await step_8054(b"P61:5,1")
+        handshake_ok = False
 
         # Verify SQLite integrity on all three DBs & read map_id/uuid
         gen_path = out_dir / "general.db"
@@ -353,8 +423,8 @@ async def _pull_map_from_tracker_impl(
             if chk != "ok":
                 raise RuntimeError(f"map_{map_id}.db 完整性校验失败: {chk}")
             urow = mcon.execute("SELECT uuid_, create_sys_time_ FROM Map_main LIMIT 1").fetchone()
-            kf_cnt = mcon.execute("SELECT count(*) FROM KeyFrame_main").fetchone()[0]
-            mp_cnt = mcon.execute("SELECT count(*) FROM MapPoint_main").fetchone()[0]
+            kf_cnt = mcon.execute("SELECT count(*) FROM KeyFrame_main WHERE mbBad=0").fetchone()[0]
+            mp_cnt = mcon.execute("SELECT count(*) FROM MapPoint_main WHERE mbBad=0").fetchone()[0]
         finally:
             mcon.close()
 
@@ -367,34 +437,51 @@ async def _pull_map_from_tracker_impl(
         finally:
             kcon.close()
 
-        manifest = {
+        meta = {
             "source_ip": source_ip,
-            "pulled_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "map_id": map_id,
             "uuid": str(urow[0]) if urow else "",
             "create_sys_time": urow[1] if urow else "",
-            "keyframes": kf_cnt,
-            "mappoints": mp_cnt,
+            "keyframes": int(kf_cnt),
+            "mappoints": int(mp_cnt),
             "total_bytes": total_bytes,
+            "pulled_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "files": saved_files,
         }
-        (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        return manifest
+        (out_dir / "manifest.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return meta
     finally:
         keepalive_stop.set()
         if keepalive_task is not None:
             keepalive_task.cancel()
             await asyncio.gather(keepalive_task, return_exceptions=True)
+        # Best-effort graceful 8054 close so the tracker immediately frees its session slot
+        if handshake_ok and w8054 is not None and not w8054.is_closing():
+            try:
+                w8054.write(build_8054_client(b"P61:5,1"))
+                await asyncio.wait_for(w8054.drain(), 1.5)
+            except Exception:
+                pass
         await close_writer(w8053)
         await close_writer(w8054)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", required=True, help="Source UTK IPv4 address")
-    parser.add_argument("--out", type=Path, required=True, help="Output directory")
+    parser.add_argument("source_ip", help="IP address of an online UTK tracker")
+    parser.add_argument("--out", type=Path, required=True, help="Output directory for pulled map DBs")
+    parser.add_argument("--timeout", type=float, default=210.0)
+    parser.add_argument("--retries", type=int, default=3)
     args = parser.parse_args()
-    res = asyncio.run(pull_map_from_tracker(args.source, args.out, progress=lambda m: print(m, flush=True)))
+    res = asyncio.run(
+        pull_map_from_tracker(
+            args.source_ip,
+            args.out,
+            progress=lambda m: print(m, flush=True),
+            timeout=args.timeout,
+            max_attempts=args.retries,
+        )
+    )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
