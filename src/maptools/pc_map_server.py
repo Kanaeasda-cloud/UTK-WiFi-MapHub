@@ -14,9 +14,11 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
+import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import struct
 import sys
@@ -36,12 +38,24 @@ DEFAULT_GRAVITY_INFO = base64.b64decode(
 )
 
 
-def inspect_map_dir(map_dir: Path) -> tuple[int, int, Path, Path, Path]:
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(512 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inspect_map_dir(map_dir: Path, verify_integrity: bool = True) -> tuple[int, int, Path, Path, Path]:
     general = map_dir / "general.db"
     if not general.is_file():
         raise FileNotFoundError(f"Missing {general}")
     con = sqlite3.connect(f"file:{general}?mode=ro", uri=True)
     try:
+        if verify_integrity:
+            chk = con.execute("PRAGMA integrity_check").fetchone()[0]
+            if chk != "ok":
+                raise ValueError(f"general.db 完整性校验失败: {chk}")
         row = con.execute("SELECT map_id FROM multimap_file LIMIT 1").fetchone()
     finally:
         con.close()
@@ -56,14 +70,57 @@ def inspect_map_dir(map_dir: Path) -> tuple[int, int, Path, Path, Path]:
         with p.open("rb") as fh:
             if fh.read(16) != b"SQLite format 3\x00":
                 raise ValueError(f"{p} is not a valid SQLite 3 database")
+
     mcon = sqlite3.connect(f"file:{map_db}?mode=ro", uri=True)
     try:
-        urow = mcon.execute("SELECT uuid_ FROM Map_main LIMIT 1").fetchone()
+        if verify_integrity:
+            chk = mcon.execute("PRAGMA integrity_check").fetchone()[0]
+            if chk != "ok":
+                raise ValueError(f"map_{map_id}.db 完整性校验失败: {chk}")
+        urow = mcon.execute("SELECT mnId, uuid_ FROM Map_main LIMIT 1").fetchone()
+        good_kfs = int(mcon.execute("SELECT count(*) FROM KeyFrame_main WHERE mbBad=0").fetchone()[0])
+        good_mps = int(mcon.execute("SELECT count(*) FROM MapPoint_main WHERE mbBad=0").fetchone()[0])
     finally:
         mcon.close()
-    if not urow or urow[0] is None:
+    if not urow or urow[1] is None:
         raise ValueError(f"No uuid_ found in {map_db}")
-    map_uuid = int(urow[0])
+    internal_id = int(urow[0]) if urow[0] is not None else map_id
+    if internal_id != map_id:
+        raise ValueError(f"地图编号不一致：general.db={map_id}, map_{map_id}.db 内部 mnId={internal_id}，拒绝回灌！")
+    map_uuid = int(urow[1])
+    if map_uuid == 0:
+        raise ValueError(f"map_{map_id}.db 的 uuid_ 为 0，拒绝回灌！")
+    if verify_integrity and (good_kfs < 5 or good_mps < 20):
+        raise ValueError(f"地图 {map_id} 数据异常过少（{good_kfs} 帧 / {good_mps} 点），拒绝回灌！")
+
+    if verify_integrity:
+        kcon = sqlite3.connect(f"file:{kf_db}?mode=ro", uri=True)
+        try:
+            chk = kcon.execute("PRAGMA integrity_check").fetchone()[0]
+            if chk != "ok":
+                raise ValueError(f"kf_{map_id}.db 完整性校验失败: {chk}")
+            pyr_cnt = int(kcon.execute("SELECT count(*) FROM KeyFrame_pyramid").fetchone()[0])
+            if pyr_cnt < 1:
+                raise ValueError(f"kf_{map_id}.db 关键帧图像金字塔为空，拒绝回灌！")
+        finally:
+            kcon.close()
+
+        # Verify manifest.json SHA-256 checksums if present (prevents corrupted or mixed-up files)
+        mf = map_dir / "manifest.json"
+        if mf.is_file():
+            try:
+                mdata = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                mdata = {}
+            files_meta = mdata.get("files") if isinstance(mdata, dict) else None
+            if isinstance(files_meta, dict):
+                for p in (general, map_db, kf_db):
+                    finfo = files_meta.get(p.name)
+                    if isinstance(finfo, dict) and finfo.get("sha256"):
+                        actual_sha = _sha256_file(p)
+                        if actual_sha.lower() != str(finfo["sha256"]).lower():
+                            raise ValueError(f"文件 {p.name} SHA-256 校验不匹配（文件可能已损坏或被替换），拒绝回灌！")
+
     return map_id, map_uuid, general, map_db, kf_db
 
 
@@ -237,6 +294,13 @@ class PCMapServer:
             await close_writer(writer)
             return
         ip = peer[0]
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+            except OSError:
+                pass
         st = self.client(ip)
         outbox: deque[tuple[int | None, bytes]] = deque()
         try:
@@ -287,6 +351,13 @@ class PCMapServer:
             await close_writer(writer)
             return
         ip = peer[0]
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+            except OSError:
+                pass
         st = self.client(ip)
         try:
             while True:
@@ -427,15 +498,26 @@ async def push_map_to_trackers(
                     job.cancelled.set()
                     await asyncio.shield(task)
             cst = server.client(ip)
+            raw_received = bool(job.state.get("received"))
+            all_dbs_acked = {"6", "7", "8"}.issubset(cst.acked_keys)
+            skipped_same_uuid = bool(raw_received and cst.files_acked == 0 and cst.bytes_sent == 0)
+            err_msg = job.state.get("error", "")
+            # Guard: if data started transferring but not all 3 SQLite DBs (keys 6,7,8) were ACKed, do NOT mark success!
+            if raw_received and not all_dbs_acked and not skipped_same_uuid:
+                raw_received = False
+                err_msg = f"传输不完整（仅确认 {sorted(cst.acked_keys)}，缺少完整三库确认）"
             res = {
                 "map_id": server.map_id,
                 "uuid": str(server.map_uuid),
                 "receiver": ip,
                 "bytes_sent": cst.bytes_sent,
                 "files_acked": cst.files_acked,
-                "received": bool(job.state.get("received")),
+                "all_dbs_acked": all_dbs_acked,
+                "skipped_same_uuid": skipped_same_uuid,
+                "used_default_gravity": server.used_default_gravity,
+                "received": raw_received,
                 "localized": bool(job.state.get("localized")),
-                "error": job.state.get("error", ""),
+                "error": err_msg,
                 "text": job.state.get("text", ""),
             }
             if on_device_done is not None:
