@@ -114,6 +114,20 @@ namespace UtkHub
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
+
+        public static void ApplyDarkControlTheme(Control c, string themeName = "DarkMode_Explorer")
+        {
+            if (c == null) return;
+            Action apply = delegate
+            {
+                try { if (c.IsHandleCreated) SetWindowTheme(c.Handle, themeName, null); } catch { }
+            };
+            c.HandleCreated += delegate { apply(); };
+            if (c.IsHandleCreated) apply();
+        }
+
         public static void ApplyWin11Chrome(Form form)
         {
             if (form == null) return;
@@ -1131,8 +1145,8 @@ namespace UtkHub
             BackColor = Theme.Bg;
             ForeColor = Theme.Text;
             Font = Theme.Normal;
-            ClientSize = new Size(1160, 680);
-            MinimumSize = new Size(920, 540);
+            ClientSize = new Size(1180, 760);
+            MinimumSize = new Size(920, 560);
             StartPosition = FormStartPosition.CenterScreen;
             Theme.ApplyWin11Chrome(this);
             var appIcon = Theme.CreateAppIcon();
@@ -1205,6 +1219,7 @@ namespace UtkHub
             countLabel.AutoSize = true; countLabel.ForeColor = Theme.Dim; countLabel.Font = Theme.Small; countLabel.Margin = new Padding(0, 8, 0, 0);
             trackerTitle.Controls.AddRange(new Control[] { lt, countLabel });
             var trackerScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty, BackColor = Theme.Panel };
+            Theme.ApplyDarkControlTheme(trackerScroll);
             trackerScroll.Controls.Add(list);
             trackerScroll.Resize += delegate { list.Width = Math.Max(1, trackerScroll.ClientSize.Width); };
             list.RowAction += OnRowAction;
@@ -1248,17 +1263,30 @@ namespace UtkHub
 
             var tabBody = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Panel };
 
-            // === TAB 1: Map Hub & Fusion (WinUI 3 SettingsCard stack) ===
+            // === TAB 1: Map Hub & Fusion (Scrollable WinUI 3 SettingsCard stack so Log never gets clipped!) ===
             mapHubPanel.Dock = DockStyle.Fill;
             mapHubPanel.BackColor = Theme.Panel;
-            var hubLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, BackColor = Theme.Panel, Margin = Padding.Empty };
+            mapHubPanel.AutoScroll = true;
+            Theme.ApplyDarkControlTheme(mapHubPanel);
+            var hubLayout = new TableLayoutPanel
+            {
+                Location = Point.Empty,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 4,
+                BackColor = Theme.Panel,
+                Margin = Padding.Empty,
+                Padding = new Padding(0, 0, 2, 4)
+            };
+            hubLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             hubLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hubLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hubLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hubLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             // Card 0: SteamVR Dashboard Overlay (single aligned SettingsCard row: left title+status, right toggle+button)
-            var cardVr = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, BackColor = Theme.Inset, Padding = new Padding(14, 10, 14, 10), Margin = new Padding(0, 6, 0, 8) };
+            var cardVr = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, BackColor = Theme.Inset, Padding = new Padding(12, 8, 12, 8), Margin = new Padding(0, 4, 0, 8) };
             cardVr.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             cardVr.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             cardVr.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -1288,10 +1316,10 @@ namespace UtkHub
             cardVr.Controls.Add(btnVrOverlayToggle, 2, 0);
 
             // Card 1: Map Update & Fusion (strict grid alignment)
-            var card1 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 4, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 8) };
-            var c1Title = new Label { Text = "地图更新", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+            var card1 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 4, BackColor = Theme.Inset, Padding = new Padding(12, 10, 12, 10), Margin = new Padding(0, 0, 0, 8) };
+            var c1Title = new Label { Text = "地图更新", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 6) };
 
-            var c1Row1 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
+            var c1Row1 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 6) };
             c1Row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             c1Row1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 188));
             c1Row1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -1302,7 +1330,8 @@ namespace UtkHub
             evolveModeCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             evolveModeCombo.Dock = DockStyle.Fill;
             evolveModeCombo.Font = Theme.Small;
-            evolveModeCombo.BackColor = Theme.Surface; evolveModeCombo.ForeColor = Theme.Text; evolveModeCombo.FlatStyle = FlatStyle.Flat;
+            evolveModeCombo.BackColor = Theme.Surface; evolveModeCombo.ForeColor = Theme.Text;
+            Theme.ApplyDarkControlTheme(evolveModeCombo, "DarkMode_CFD");
             evolveModeCombo.Margin = new Padding(0, 4, 8, 0);
             evolveModeCombo.Items.AddRange(new object[] { "融合并回灌", "仅拉取并融合（不回灌）", "单机同步（不融合）" });
             evolveModeCombo.SelectedIndex = 0;
@@ -1314,7 +1343,7 @@ namespace UtkHub
             c1Row1.Controls.Add(evolveModeCombo, 1, 0);
             c1Row1.Controls.Add(btnPcCancel, 2, 0);
 
-            var c1Row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
+            var c1Row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 6) };
             chkFusion.Text = "多台融合";
             chkFusion.Checked = true;
             chkFusion.AutoSize = true;
@@ -1346,7 +1375,7 @@ namespace UtkHub
             pcStatusLabel.ForeColor = Theme.Dim;
             pcStatusLabel.Font = Theme.Small;
             pcStatusLabel.AutoSize = true;
-            pcStatusLabel.Margin = new Padding(0, 0, 0, 6);
+            pcStatusLabel.Margin = new Padding(0, 0, 0, 5);
             pcProgress.Dock = DockStyle.Fill;
             pcProgress.Height = 6;
             pcProgress.Margin = Padding.Empty;
@@ -1360,27 +1389,28 @@ namespace UtkHub
             card1.Controls.Add(c1Row3, 0, 3);
 
             // Card 2: Local Map Library (strict flush-left & flush-right grid alignment)
-            var card2 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 5, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 8) };
-            var c2Title = new Label { Text = "本地地图库", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+            var card2 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 5, BackColor = Theme.Inset, Padding = new Padding(12, 10, 12, 10), Margin = new Padding(0, 0, 0, 8) };
+            var c2Title = new Label { Text = "本地地图库", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 6) };
 
-            var c2CatRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
-            catAllBtn = Theme.MakeButton("全部", Theme.Surface); catAllBtn.Font = Theme.Small; catAllBtn.MinimumSize = new Size(0, 28); catAllBtn.Padding = new Padding(10, 2, 10, 2); catAllBtn.Margin = new Padding(0, 0, 6, 0);
-            catFusedBtn = Theme.MakeButton("融合地图", Theme.Surface); catFusedBtn.Font = Theme.Small; catFusedBtn.MinimumSize = new Size(0, 28); catFusedBtn.Padding = new Padding(10, 2, 10, 2); catFusedBtn.Margin = new Padding(0, 0, 6, 0);
-            catPulledBtn = Theme.MakeButton("单台拉取", Theme.Surface); catPulledBtn.Font = Theme.Small; catPulledBtn.MinimumSize = new Size(0, 28); catPulledBtn.Padding = new Padding(10, 2, 10, 2); catPulledBtn.Margin = new Padding(0, 0, 6, 0);
-            catLegacyBtn = Theme.MakeButton("历史备份", Theme.Surface); catLegacyBtn.Font = Theme.Small; catLegacyBtn.MinimumSize = new Size(0, 28); catLegacyBtn.Padding = new Padding(10, 2, 10, 2); catLegacyBtn.Margin = new Padding(0, 0, 0, 0);
+            var c2CatRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 6) };
+            catAllBtn = Theme.MakeButton("全部", Theme.Surface); catAllBtn.Font = Theme.Small; catAllBtn.MinimumSize = new Size(0, 26); catAllBtn.Padding = new Padding(10, 2, 10, 2); catAllBtn.Margin = new Padding(0, 0, 6, 0);
+            catFusedBtn = Theme.MakeButton("融合地图", Theme.Surface); catFusedBtn.Font = Theme.Small; catFusedBtn.MinimumSize = new Size(0, 26); catFusedBtn.Padding = new Padding(10, 2, 10, 2); catFusedBtn.Margin = new Padding(0, 0, 6, 0);
+            catPulledBtn = Theme.MakeButton("单台拉取", Theme.Surface); catPulledBtn.Font = Theme.Small; catPulledBtn.MinimumSize = new Size(0, 26); catPulledBtn.Padding = new Padding(10, 2, 10, 2); catPulledBtn.Margin = new Padding(0, 0, 6, 0);
+            catLegacyBtn = Theme.MakeButton("历史备份", Theme.Surface); catLegacyBtn.Font = Theme.Small; catLegacyBtn.MinimumSize = new Size(0, 26); catLegacyBtn.Padding = new Padding(10, 2, 10, 2); catLegacyBtn.Margin = new Padding(0, 0, 0, 0);
             catAllBtn.Click += delegate { SetMapCategory("all"); };
             catFusedBtn.Click += delegate { SetMapCategory("fused"); };
             catPulledBtn.Click += delegate { SetMapCategory("pulled"); };
             catLegacyBtn.Click += delegate { SetMapCategory("legacy"); };
             c2CatRow.Controls.AddRange(new Control[] { catAllBtn, catFusedBtn, catPulledBtn, catLegacyBtn });
 
-            var c2Row1 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 6) };
+            var c2Row1 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 5) };
             c2Row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             c2Row1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             c2Row1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             pcMapCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             pcMapCombo.Dock = DockStyle.Fill; pcMapCombo.Font = Theme.Small;
-            pcMapCombo.BackColor = Theme.Surface; pcMapCombo.ForeColor = Theme.Text; pcMapCombo.FlatStyle = FlatStyle.Flat;
+            pcMapCombo.BackColor = Theme.Surface; pcMapCombo.ForeColor = Theme.Text;
+            Theme.ApplyDarkControlTheme(pcMapCombo, "DarkMode_CFD");
             pcMapCombo.Margin = new Padding(0, 4, 8, 0);
             pcMapCombo.SelectedIndexChanged += delegate { UpdateSelectedMapSummary(); };
             btnPcRefresh = Theme.MakeButton("刷新", Theme.Surface); btnPcRefresh.Font = Theme.Small; btnPcRefresh.MinimumSize = new Size(64, 30); btnPcRefresh.Margin = new Padding(0, 0, 6, 0);
@@ -1393,7 +1423,7 @@ namespace UtkHub
             pcMapInfoLabel.ForeColor = Theme.Dim;
             pcMapInfoLabel.Font = Theme.Small;
             pcMapInfoLabel.AutoSize = true;
-            pcMapInfoLabel.Margin = new Padding(0, 0, 0, 8);
+            pcMapInfoLabel.Margin = new Padding(0, 0, 0, 6);
 
             var c2Row2 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4, RowCount = 1, BackColor = Theme.Inset, Margin = Padding.Empty };
             c2Row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -1403,7 +1433,8 @@ namespace UtkHub
             var tgtLbl = new Label { Text = "目标", AutoSize = true, ForeColor = Theme.Dim, Font = Theme.Small, Margin = new Padding(0, 7, 8, 0) };
             pcTargetCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             pcTargetCombo.Dock = DockStyle.Fill; pcTargetCombo.Font = Theme.Small;
-            pcTargetCombo.BackColor = Theme.Surface; pcTargetCombo.ForeColor = Theme.Text; pcTargetCombo.FlatStyle = FlatStyle.Flat;
+            pcTargetCombo.BackColor = Theme.Surface; pcTargetCombo.ForeColor = Theme.Text;
+            Theme.ApplyDarkControlTheme(pcTargetCombo, "DarkMode_CFD");
             pcTargetCombo.Margin = new Padding(0, 4, 8, 0);
             btnPcPush = Theme.MakeButton("Wi-Fi 灌入", Theme.Surface); btnPcPush.MinimumSize = new Size(92, 30); btnPcPush.Margin = new Padding(0, 0, 6, 0);
             btnPcPull = Theme.MakeButton("拉取备份", Theme.Surface); btnPcPull.MinimumSize = new Size(82, 30); btnPcPull.Margin = new Padding(0, 0, 0, 0);
@@ -1418,8 +1449,8 @@ namespace UtkHub
             card2.Controls.Add(pcMapInfoLabel, 0, 3);
             card2.Controls.Add(c2Row2, 0, 4);
 
-            // Card 3: Output Log
-            var card3 = new FluentCardTable { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Theme.Inset, Padding = new Padding(12), Margin = Padding.Empty };
+            // Card 3: Output Log (guaranteed >= 150px tall, fills remaining space & scrollable!)
+            var card3 = new FluentCardTable { Dock = DockStyle.Fill, MinimumSize = new Size(0, 150), ColumnCount = 1, RowCount = 2, BackColor = Theme.Inset, Padding = new Padding(12, 10, 12, 10), Margin = Padding.Empty };
             card3.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
             card3.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var c3Title = new Label { Text = "日志", Font = Theme.Small, ForeColor = Theme.Dim, Dock = DockStyle.Fill };
@@ -1431,7 +1462,9 @@ namespace UtkHub
             pcLogBox.ForeColor = Theme.Dim;
             pcLogBox.Font = Theme.Mono;
             pcLogBox.Dock = DockStyle.Fill;
+            pcLogBox.MinimumSize = new Size(0, 105);
             pcLogBox.Text = "暂无记录。";
+            Theme.ApplyDarkControlTheme(pcLogBox);
             card3.Controls.Add(c3Title, 0, 0);
             card3.Controls.Add(pcLogBox, 0, 1);
 
@@ -1440,6 +1473,16 @@ namespace UtkHub
             hubLayout.Controls.Add(card2, 0, 2);
             hubLayout.Controls.Add(card3, 0, 3);
             mapHubPanel.Controls.Add(hubLayout);
+
+            Action syncHubScrollSize = delegate
+            {
+                int availW = Math.Max(200, mapHubPanel.ClientSize.Width);
+                hubLayout.MinimumSize = new Size(availW, mapHubPanel.ClientSize.Height);
+                hubLayout.MaximumSize = new Size(availW, 0);
+                hubLayout.Width = availW;
+            };
+            mapHubPanel.Resize += delegate { syncHubScrollSize(); };
+            mapHubPanel.Layout += delegate { syncHubScrollSize(); };
 
             btnEvolve.Click += delegate
             {
