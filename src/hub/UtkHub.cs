@@ -1071,6 +1071,14 @@ namespace UtkHub
         }
     }
 
+    class PcMapItem
+    {
+        public string Path, Label, Summary, Category, CategoryLabel, ShortUuid, UpdatedAt;
+        public int MapId, Keyframes, Mappoints;
+        public bool HasGravity;
+        public double SizeMb;
+    }
+
     class MainForm : Form
     {
         readonly Label svcText = new Label();
@@ -1080,17 +1088,24 @@ namespace UtkHub
         readonly Panel mapHubPanel = new Panel();
         readonly TableLayoutPanel scanPanel = new TableLayoutPanel();
         readonly FluentToggleSwitch chkFusion = new FluentToggleSwitch();
+        readonly FluentToggleSwitch chkSafePush = new FluentToggleSwitch();
         readonly FluentToggleSwitch chkVrAutoLaunch = new FluentToggleSwitch();
         readonly Button btnVrOverlayToggle;
         readonly Label vrOverlayStatus = new Label();
-        readonly Button btnFusionToggle, btnEvolve, btnPcCancel, btnPcRefresh, btnPcPush, btnPcPull;
+        readonly Button btnFusionToggle, btnEvolve, btnPcCancel, btnPcRefresh, btnPcOpenDir, btnPcPush, btnPcPull;
+        readonly Button catAllBtn, catFusedBtn, catPulledBtn, catLegacyBtn;
+        readonly ComboBox evolveModeCombo = new ComboBox();
         readonly ComboBox pcMapCombo = new ComboBox();
         readonly ComboBox pcTargetCombo = new ComboBox();
+        readonly Label pcMapInfoLabel = new Label();
         readonly Label pcStatusLabel = new Label();
         readonly FluentProgressBar pcProgress = new FluentProgressBar();
         readonly TextBox pcLogBox = new TextBox();
+        readonly List<PcMapItem> allPcMaps = new List<PcMapItem>();
+        readonly List<PcMapItem> filteredPcMaps = new List<PcMapItem>();
         readonly List<string> pcMapPaths = new List<string>();
         readonly List<string> pcTargetIps = new List<string>();
+        string activeMapCategory = "all";
         readonly TrackerList list = new TrackerList();
         readonly Label countLabel = new Label();
         readonly FlowLayoutPanel steps = new FlowLayoutPanel();
@@ -1247,25 +1262,44 @@ namespace UtkHub
             var card1 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 4, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 8) };
             var c1Title = new Label { Text = "地图更新", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
             var c1Row1 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
-            btnEvolve = Theme.MakeButton("拉取、融合并同步全部设备", Theme.Accent);
+            btnEvolve = Theme.MakeButton("拉取、融合并回灌", Theme.Accent);
             btnEvolve.Padding = new Padding(14, 5, 14, 5);
+            evolveModeCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            evolveModeCombo.Width = 172; evolveModeCombo.Font = Theme.Small;
+            evolveModeCombo.BackColor = Theme.Surface; evolveModeCombo.ForeColor = Theme.Text; evolveModeCombo.FlatStyle = FlatStyle.Flat;
+            evolveModeCombo.Margin = new Padding(6, 5, 6, 0);
+            evolveModeCombo.Items.AddRange(new object[] { "融合并回灌", "仅拉取并融合（不回灌）", "单机同步（不融合）" });
+            evolveModeCombo.SelectedIndex = 0;
             btnPcCancel = Theme.MakeButton("取消", Theme.Surface);
             btnPcCancel.Enabled = false;
-            c1Row1.Controls.AddRange(new Control[] { btnEvolve, btnPcCancel });
+            c1Row1.Controls.AddRange(new Control[] { btnEvolve, evolveModeCombo, btnPcCancel });
 
             var c1Row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
-            chkFusion.Text = "多台地图融合";
-            chkFusion.Checked = true; // 默认开启
+            chkFusion.Text = "多台融合";
+            chkFusion.Checked = true;
             chkFusion.AutoSize = true;
             chkFusion.ForeColor = Theme.Text;
-            chkFusion.Margin = new Padding(0, 2, 12, 0);
-            var fusionHint = new Label { Text = "合并多台视角，提升定位稳定度", ForeColor = Theme.Dim, Font = Theme.Small, AutoSize = true, Margin = new Padding(0, 6, 10, 0) };
+            chkFusion.Font = Theme.Small;
+            chkFusion.Margin = new Padding(0, 2, 14, 0);
+            chkSafePush.Text = "安全回灌";
+            chkSafePush.Checked = true;
+            chkSafePush.AutoSize = true;
+            chkSafePush.ForeColor = Theme.Text;
+            chkSafePush.Font = Theme.Small;
+            chkSafePush.Margin = new Padding(0, 2, 10, 0);
+            var safeHint = new Label { Text = "仅回灌同源已拉取设备，防止误覆盖", ForeColor = Theme.Dim, Font = Theme.Small, AutoSize = true, Margin = new Padding(0, 6, 0, 0) };
             btnFusionToggle = Theme.MakeButton("关闭融合", Theme.Surface);
             btnFusionToggle.Font = Theme.Small;
-            btnFusionToggle.Visible = false; // WinUI ToggleSwitch provides direct ON/OFF control
+            btnFusionToggle.Visible = false;
             btnFusionToggle.Click += delegate { chkFusion.Checked = !chkFusion.Checked; };
             chkFusion.CheckedChanged += delegate { SyncFusionUi(); };
-            c1Row2.Controls.AddRange(new Control[] { chkFusion, fusionHint });
+            evolveModeCombo.SelectedIndexChanged += delegate
+            {
+                if (evolveModeCombo.SelectedIndex == 2 && chkFusion.Checked) chkFusion.Checked = false;
+                else if (evolveModeCombo.SelectedIndex != 2 && !chkFusion.Checked) chkFusion.Checked = true;
+                SyncFusionUi();
+            };
+            c1Row2.Controls.AddRange(new Control[] { chkFusion, chkSafePush, safeHint });
 
             var c1Row3 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 2, BackColor = Theme.Inset, Margin = Padding.Empty };
             pcStatusLabel.Text = "就绪";
@@ -1284,17 +1318,36 @@ namespace UtkHub
             card1.Controls.Add(c1Row2, 0, 2);
             card1.Controls.Add(c1Row3, 0, 3);
 
-            // Card 2: Local Map Library
-            var card2 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 3, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 8) };
-            var c2Title = new Label { Text = "本地地图库", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
-            var c2Row1 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
+            // Card 2: Local Map Library (Classified: 全部 / 融合地图 / 单台拉取 / 历史备份)
+            var card2 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 5, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 8) };
+            var c2Title = new Label { Text = "本地地图库", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 6) };
+
+            var c2CatRow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 6) };
+            catAllBtn = Theme.MakeButton("全部", Theme.Surface); catAllBtn.Font = Theme.Small; catAllBtn.MinimumSize = new Size(0, 26); catAllBtn.Padding = new Padding(8, 2, 8, 2);
+            catFusedBtn = Theme.MakeButton("融合地图", Theme.Surface); catFusedBtn.Font = Theme.Small; catFusedBtn.MinimumSize = new Size(0, 26); catFusedBtn.Padding = new Padding(8, 2, 8, 2);
+            catPulledBtn = Theme.MakeButton("单台拉取", Theme.Surface); catPulledBtn.Font = Theme.Small; catPulledBtn.MinimumSize = new Size(0, 26); catPulledBtn.Padding = new Padding(8, 2, 8, 2);
+            catLegacyBtn = Theme.MakeButton("历史备份", Theme.Surface); catLegacyBtn.Font = Theme.Small; catLegacyBtn.MinimumSize = new Size(0, 26); catLegacyBtn.Padding = new Padding(8, 2, 8, 2);
+            catAllBtn.Click += delegate { SetMapCategory("all"); };
+            catFusedBtn.Click += delegate { SetMapCategory("fused"); };
+            catPulledBtn.Click += delegate { SetMapCategory("pulled"); };
+            catLegacyBtn.Click += delegate { SetMapCategory("legacy"); };
+            c2CatRow.Controls.AddRange(new Control[] { catAllBtn, catFusedBtn, catPulledBtn, catLegacyBtn });
+
+            var c2Row1 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 6) };
             pcMapCombo.DropDownStyle = ComboBoxStyle.DropDownList;
-            pcMapCombo.Width = 430; pcMapCombo.Font = Theme.Small;
+            pcMapCombo.Width = 390; pcMapCombo.Font = Theme.Small;
             pcMapCombo.BackColor = Theme.Surface; pcMapCombo.ForeColor = Theme.Text; pcMapCombo.FlatStyle = FlatStyle.Flat;
-            pcMapCombo.Margin = new Padding(0, 4, 8, 0);
-            btnPcRefresh = Theme.MakeButton("刷新", Theme.Surface);
-            btnPcRefresh.Font = Theme.Small;
-            c2Row1.Controls.AddRange(new Control[] { pcMapCombo, btnPcRefresh });
+            pcMapCombo.Margin = new Padding(0, 4, 6, 0);
+            pcMapCombo.SelectedIndexChanged += delegate { UpdateSelectedMapSummary(); };
+            btnPcRefresh = Theme.MakeButton("刷新", Theme.Surface); btnPcRefresh.Font = Theme.Small;
+            btnPcOpenDir = Theme.MakeButton("打开目录", Theme.Surface); btnPcOpenDir.Font = Theme.Small;
+            c2Row1.Controls.AddRange(new Control[] { pcMapCombo, btnPcRefresh, btnPcOpenDir });
+
+            pcMapInfoLabel.Text = "未选择地图";
+            pcMapInfoLabel.ForeColor = Theme.Dim;
+            pcMapInfoLabel.Font = Theme.Small;
+            pcMapInfoLabel.AutoSize = true;
+            pcMapInfoLabel.Margin = new Padding(0, 0, 0, 6);
 
             var c2Row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = Padding.Empty };
             var tgtLbl = new Label { Text = "目标", AutoSize = true, ForeColor = Theme.Dim, Font = Theme.Small, Margin = new Padding(0, 8, 8, 0) };
@@ -1303,12 +1356,14 @@ namespace UtkHub
             pcTargetCombo.BackColor = Theme.Surface; pcTargetCombo.ForeColor = Theme.Text; pcTargetCombo.FlatStyle = FlatStyle.Flat;
             pcTargetCombo.Margin = new Padding(0, 4, 8, 0);
             btnPcPush = Theme.MakeButton("Wi-Fi 灌入", Theme.Surface);
-            btnPcPull = Theme.MakeButton("仅拉取备份", Theme.Surface);
+            btnPcPull = Theme.MakeButton("拉取备份", Theme.Surface);
             c2Row2.Controls.AddRange(new Control[] { tgtLbl, pcTargetCombo, btnPcPush, btnPcPull });
 
             card2.Controls.Add(c2Title, 0, 0);
-            card2.Controls.Add(c2Row1, 0, 1);
-            card2.Controls.Add(c2Row2, 0, 2);
+            card2.Controls.Add(c2CatRow, 0, 1);
+            card2.Controls.Add(c2Row1, 0, 2);
+            card2.Controls.Add(pcMapInfoLabel, 0, 3);
+            card2.Controls.Add(c2Row2, 0, 4);
 
             // Card 3: Output Log
             var card3 = new FluentCardTable { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Theme.Inset, Padding = new Padding(12), Margin = Padding.Empty };
@@ -1335,46 +1390,79 @@ namespace UtkHub
 
             btnEvolve.Click += delegate
             {
-                bool useFusion = chkFusion.Checked;
+                string mode = evolveModeCombo.SelectedIndex == 1 ? "merge_only" : evolveModeCombo.SelectedIndex == 2 ? "sync" : "evolve";
+                bool useFusion = mode != "sync" && chkFusion.Checked;
+                bool safePush = chkSafePush.Checked;
+                string srcIp = (pcTargetCombo.SelectedIndex > 0 && pcTargetCombo.SelectedIndex < pcTargetIps.Count)
+                    ? pcTargetIps[pcTargetCombo.SelectedIndex] : "";
                 int total = list.Rows.Count;
                 int online = list.Rows.FindAll(row => row.Track != "nodata").Count;
                 int ready = list.Rows.FindAll(row => row.PositionValid).Count;
+                string safeDesc = safePush ? "安全回灌已开启（仅回灌本次成功拉取且同源的设备，不覆盖拉取失败或不同源设备）。"
+                    : "注意：安全回灌已关闭，将覆盖全部在线设备！";
                 string tip;
-                if (useFusion && ready < 2)
+                if (mode == "merge_only")
                 {
-                    tip = "注意：当前只有 " + ready + " / " + Math.Max(total, online) + " 台处于正常定位，无法多台融合！\n建议等其他追踪器全部变成绿色「追踪中」后再操作。\n\n仍要继续只处理当前就绪的设备吗？";
+                    tip = "将拉取当前 " + ready + " 台就绪设备并分类归档到「02-单台拉取」，同源融合后存入「01-融合地图」（不会回灌任何设备）。继续？";
                 }
-                else if (ready < total || online < total)
+                else if (useFusion && ready < 2)
                 {
-                    tip = "注意：当前仅 " + ready + " / " + total + " 台处于定位中（在线 " + online + " 台），未就绪的设备本次不会参与。\n\n确定继续吗？";
+                    tip = "注意：当前仅 " + ready + " / " + Math.Max(total, online) + " 台正常定位，不足 2 台无法多台融合。\n" + safeDesc + "\n\n仍要继续吗？";
                 }
                 else
                 {
-                    tip = useFusion
-                        ? "当前 " + ready + " / " + total + " 台全部就绪。\n将通过 Wi-Fi 并发拉取、融合为一张高可信度地图后同时灌回全部 " + online + " 台设备。继续？"
-                        : "当前 " + ready + " / " + total + " 台全部就绪（已关闭融合）。\n将直接同步地图到全部 " + online + " 台设备。继续？";
+                    tip = (useFusion ? "模式：拉取 → 同源融合 → 校验回灌\n" : "模式：单机拉取 → 直接同步（不融合）\n")
+                        + "当前就绪：" + ready + " / " + total + " 台（在线 " + online + " 台）\n" + safeDesc + "\n\n确定继续？";
                 }
                 if (!Confirm(tip)) return;
-                PostAsync("/api/pc-maps/evolve", D("fusion", useFusion), "启动更新失败");
+                var body = new Dictionary<string, object>
+                {
+                    { "fusion", useFusion },
+                    { "mode", mode },
+                    { "safePush", safePush },
+                    { "source", srcIp }
+                };
+                PostAsync("/api/pc-maps/evolve", body, "启动更新失败");
             };
             btnPcCancel.Click += delegate { PostAsync("/api/pc-maps/cancel", null, null); };
             btnPcRefresh.Click += delegate { RefreshPcMapsAsync(); };
-            btnPcPull.Click += delegate { PostAsync("/api/pc-maps/pull", null, "拉取备份失败"); };
+            btnPcOpenDir.Click += delegate
+            {
+                string selPath = (pcMapCombo.SelectedIndex >= 0 && pcMapCombo.SelectedIndex < pcMapPaths.Count)
+                    ? pcMapPaths[pcMapCombo.SelectedIndex] : "";
+                var body = new Dictionary<string, object> { { "path", selPath }, { "category", activeMapCategory } };
+                PostAsync("/api/pc-maps/open-folder", body, "打开目录失败");
+            };
+            btnPcPull.Click += delegate
+            {
+                string tgtIp = (pcTargetCombo.SelectedIndex >= 0 && pcTargetCombo.SelectedIndex < pcTargetIps.Count)
+                    ? pcTargetIps[pcTargetCombo.SelectedIndex] : "all";
+                PostAsync("/api/pc-maps/pull", D("target", tgtIp), "拉取备份失败");
+            };
             btnPcPush.Click += delegate
             {
-                if (pcMapCombo.SelectedIndex < 0 || pcMapCombo.SelectedIndex >= pcMapPaths.Count)
+                if (pcMapCombo.SelectedIndex < 0 || pcMapCombo.SelectedIndex >= filteredPcMaps.Count)
                 {
-                    MessageBox.Show(this, "请先在电脑地图库中选择一张地图。", "UTK Hub");
+                    MessageBox.Show(this, "请先在本地地图库中选择一张地图。", "UTK Hub");
                     return;
                 }
-                string mapPath = pcMapPaths[pcMapCombo.SelectedIndex];
+                var item = filteredPcMaps[pcMapCombo.SelectedIndex];
                 string tgtIp = (pcTargetCombo.SelectedIndex >= 0 && pcTargetCombo.SelectedIndex < pcTargetIps.Count)
                     ? pcTargetIps[pcTargetCombo.SelectedIndex] : "all";
                 string tgtName = pcTargetCombo.SelectedItem != null ? pcTargetCombo.SelectedItem.ToString() : "全部在线设备";
-                if (!Confirm("确定通过 Wi-Fi 将所选地图灌入 [" + tgtName + "]？这会覆盖目标设备当前地图。")) return;
-                var body = new Dictionary<string, object> { { "mapDir", mapPath }, { "target", tgtIp } };
+                string gravWarn = item.HasGravity ? "重力文件：完整 ✓" : "警告：缺少 gravity_info.bin（将使用默认重力）";
+                string confirmMsg = "请核对回灌数据：\n\n"
+                    + "地图：" + item.CategoryLabel + " · 地图 " + item.MapId + "\n"
+                    + "规模：" + item.Keyframes + " 帧 / " + item.Mappoints + " 地图点（" + item.SizeMb.ToString("F1") + " MB）\n"
+                    + "版本：UUID " + item.ShortUuid + "…  (" + item.UpdatedAt + ")\n"
+                    + gravWarn + "\n"
+                    + "目标：[" + tgtName + "]\n\n"
+                    + "灌入前会自动校验三库完整性与 SHA-256 哈希，确定继续？";
+                if (!Confirm(confirmMsg)) return;
+                var body = new Dictionary<string, object> { { "mapDir", item.Path }, { "target", tgtIp } };
                 PostAsync("/api/pc-maps/push", body, "Wi-Fi 灌图失败");
             };
+            UpdateCategoryButtons();
             SyncFusionUi();
 
             // === TAB 2: Room Calibration (Secondary, for new room only) ===
@@ -1570,8 +1658,74 @@ namespace UtkHub
         void SyncFusionUi()
         {
             bool on = chkFusion.Checked;
+            if (!on && evolveModeCombo.SelectedIndex != 2) evolveModeCombo.SelectedIndex = 2;
+            else if (on && evolveModeCombo.SelectedIndex == 2) evolveModeCombo.SelectedIndex = 0;
             btnFusionToggle.Text = on ? "关闭融合" : "开启融合";
-            btnEvolve.Text = on ? "拉取、融合并同步全部设备" : "同步全部设备（不融合）";
+            btnEvolve.Text = evolveModeCombo.SelectedIndex == 1 ? "仅拉取并融合归档"
+                : on ? "拉取、融合并回灌" : "单机同步（不融合）";
+        }
+
+        void SetMapCategory(string cat)
+        {
+            activeMapCategory = cat;
+            UpdateCategoryButtons();
+            ApplyMapCategoryFilter();
+        }
+
+        void UpdateCategoryButtons()
+        {
+            int cAll = allPcMaps.Count;
+            int cFused = allPcMaps.FindAll(m => m.Category == "fused").Count;
+            int cPulled = allPcMaps.FindAll(m => m.Category == "pulled").Count;
+            int cLegacy = allPcMaps.FindAll(m => m.Category == "legacy").Count;
+            StyleCatBtn(catAllBtn, "全部 (" + cAll + ")", activeMapCategory == "all");
+            StyleCatBtn(catFusedBtn, "融合地图 (" + cFused + ")", activeMapCategory == "fused");
+            StyleCatBtn(catPulledBtn, "单台拉取 (" + cPulled + ")", activeMapCategory == "pulled");
+            StyleCatBtn(catLegacyBtn, "历史备份 (" + cLegacy + ")", activeMapCategory == "legacy");
+        }
+
+        static void StyleCatBtn(Button b, string txt, bool active)
+        {
+            if (b.Text != txt) b.Text = txt;
+            var fb = b as FluentButton;
+            if (fb != null) fb.IsAccent = active;
+            b.BackColor = active ? Theme.Accent : Theme.Surface;
+            b.ForeColor = active ? Theme.AccentInk : Theme.Text;
+            b.Invalidate();
+        }
+
+        void ApplyMapCategoryFilter()
+        {
+            string prev = pcMapCombo.SelectedIndex >= 0 && pcMapCombo.SelectedIndex < pcMapPaths.Count ? pcMapPaths[pcMapCombo.SelectedIndex] : null;
+            filteredPcMaps.Clear();
+            pcMapCombo.Items.Clear();
+            pcMapPaths.Clear();
+            foreach (var item in allPcMaps)
+            {
+                if (activeMapCategory != "all" && item.Category != activeMapCategory) continue;
+                filteredPcMaps.Add(item);
+                pcMapCombo.Items.Add(item.Label);
+                pcMapPaths.Add(item.Path);
+            }
+            if (pcMapCombo.Items.Count > 0)
+            {
+                int idx = prev != null ? pcMapPaths.IndexOf(prev) : 0;
+                pcMapCombo.SelectedIndex = idx >= 0 ? idx : 0;
+            }
+            UpdateSelectedMapSummary();
+        }
+
+        void UpdateSelectedMapSummary()
+        {
+            if (pcMapCombo.SelectedIndex < 0 || pcMapCombo.SelectedIndex >= filteredPcMaps.Count)
+            {
+                pcMapInfoLabel.Text = "当前分类下暂无地图";
+                pcMapInfoLabel.ForeColor = Theme.Dim;
+                return;
+            }
+            var it = filteredPcMaps[pcMapCombo.SelectedIndex];
+            pcMapInfoLabel.Text = it.Summary;
+            pcMapInfoLabel.ForeColor = it.HasGravity ? Theme.Dim : Theme.Warn;
         }
 
         void RefreshPcMapsAsync()
@@ -1585,29 +1739,38 @@ namespace UtkHub
                     var res = Api.Get("/api/pc-maps", 4000);
                     if (res == null || !Api.Bool(res, "ok")) return;
                     var arr = res.ContainsKey("maps") ? res["maps"] as ArrayList : null;
-                    var labels = new List<string>();
-                    var paths = new List<string>();
+                    var items = new List<PcMapItem>();
                     if (arr != null)
                     {
                         foreach (var o in arr)
                         {
                             var m = o as Dictionary<string, object>;
                             if (m == null) continue;
-                            labels.Add(Api.Str(m, "label"));
-                            paths.Add(Api.Str(m, "path"));
+                            double szMb = 0;
+                            try { if (m.ContainsKey("sizeMb") && m["sizeMb"] != null) szMb = Convert.ToDouble(m["sizeMb"]); } catch { }
+                            items.Add(new PcMapItem
+                            {
+                                Path = Api.Str(m, "path"),
+                                Label = Api.Str(m, "label"),
+                                Summary = Api.Str(m, "summary"),
+                                Category = Api.Str(m, "category"),
+                                CategoryLabel = Api.Str(m, "categoryLabel"),
+                                ShortUuid = Api.Str(m, "shortUuid"),
+                                UpdatedAt = Api.Str(m, "updatedAt"),
+                                MapId = Api.Int(m, "mapId", 0),
+                                Keyframes = Api.Int(m, "keyframes", 0),
+                                Mappoints = Api.Int(m, "mappoints", 0),
+                                HasGravity = Api.Bool(m, "hasGravity"),
+                                SizeMb = szMb
+                            });
                         }
                     }
                     BeginInvoke((Action)delegate
                     {
-                        string prev = pcMapCombo.SelectedIndex >= 0 && pcMapCombo.SelectedIndex < pcMapPaths.Count ? pcMapPaths[pcMapCombo.SelectedIndex] : null;
-                        pcMapCombo.Items.Clear();
-                        pcMapPaths.Clear();
-                        for (int i = 0; i < labels.Count; i++) { pcMapCombo.Items.Add(labels[i]); pcMapPaths.Add(paths[i]); }
-                        if (pcMapCombo.Items.Count > 0)
-                        {
-                            int idx = prev != null ? pcMapPaths.IndexOf(prev) : 0;
-                            pcMapCombo.SelectedIndex = idx >= 0 ? idx : 0;
-                        }
+                        allPcMaps.Clear();
+                        allPcMaps.AddRange(items);
+                        UpdateCategoryButtons();
+                        ApplyMapCategoryFilter();
                         pcMapsLoaded = true;
                     });
                 }
@@ -1821,15 +1984,18 @@ namespace UtkHub
             if (countLabel.Text != nextCount) countLabel.Text = nextCount;
             if (list.Height != list.WantedHeight) list.Height = list.WantedHeight;
             list.Invalidate();
+            bool mergeOnly = evolveModeCombo.SelectedIndex == 1;
             btnSync.Enabled = mapDistributionReady && !busy && online >= 2;
-            btnEvolve.Enabled = mapDistributionReady && !busy && trackingCount >= 1;
-            string nextEvolveText = (chkFusion.Checked ? "拉取、融合并同步全部设备" : "同步全部设备（不融合）")
+            btnEvolve.Enabled = (mergeOnly || mapDistributionReady) && !busy && trackingCount >= 1;
+            string nextEvolveText = (mergeOnly ? "仅拉取并融合归档" : chkFusion.Checked ? "拉取、融合并回灌" : "单机同步（不融合）")
                 + (total > 0 ? "  (" + trackingCount + "/" + total + ")" : "");
             if (btnEvolve.Text != nextEvolveText) btnEvolve.Text = nextEvolveText;
             btnPcPull.Enabled = !busy && trackingCount >= 1;
             btnPcPush.Enabled = mapDistributionReady && !busy && online >= 1 && pcMapPaths.Count > 0;
             btnPcCancel.Enabled = pcMapActive;
             chkFusion.Enabled = !busy;
+            chkSafePush.Enabled = !busy;
+            evolveModeCombo.Enabled = !busy;
             btnFusionToggle.Enabled = !busy;
 
             // keep pcTargetCombo updated ("全部在线设备" + each tracker)
