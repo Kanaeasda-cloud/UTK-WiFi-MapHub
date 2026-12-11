@@ -1775,9 +1775,9 @@ namespace UtkHub
             int cPulled = allPcMaps.FindAll(m => m.Category == "pulled").Count;
             int cLegacy = allPcMaps.FindAll(m => m.Category == "legacy").Count;
             StyleCatBtn(catAllBtn, "全部 (" + cAll + ")", activeMapCategory == "all");
-            StyleCatBtn(catFusedBtn, "融合地图 (" + cFused + ")", activeMapCategory == "fused");
-            StyleCatBtn(catPulledBtn, "单台拉取 (" + cPulled + ")", activeMapCategory == "pulled");
-            StyleCatBtn(catLegacyBtn, "历史备份 (" + cLegacy + ")", activeMapCategory == "legacy");
+            StyleCatBtn(catFusedBtn, "融合可用 (" + cFused + ")", activeMapCategory == "fused");
+            StyleCatBtn(catPulledBtn, "单台备份 (" + cPulled + ")", activeMapCategory == "pulled");
+            StyleCatBtn(catLegacyBtn, "历史 (" + cLegacy + ")", activeMapCategory == "legacy");
         }
 
         static void StyleCatBtn(Button b, string txt, bool active)
@@ -1790,9 +1790,11 @@ namespace UtkHub
             b.Invalidate();
         }
 
-        void ApplyMapCategoryFilter()
+        void ApplyMapCategoryFilter(string forceSelectPath = null)
         {
-            string prev = pcMapCombo.SelectedIndex >= 0 && pcMapCombo.SelectedIndex < pcMapPaths.Count ? pcMapPaths[pcMapCombo.SelectedIndex] : null;
+            string prev = !string.IsNullOrEmpty(forceSelectPath)
+                ? forceSelectPath
+                : (pcMapCombo.SelectedIndex >= 0 && pcMapCombo.SelectedIndex < pcMapPaths.Count ? pcMapPaths[pcMapCombo.SelectedIndex] : null);
             filteredPcMaps.Clear();
             pcMapCombo.Items.Clear();
             pcMapPaths.Clear();
@@ -1820,11 +1822,12 @@ namespace UtkHub
                 return;
             }
             var it = filteredPcMaps[pcMapCombo.SelectedIndex];
-            pcMapInfoLabel.Text = it.Summary;
+            string hint = it.Category == "fused" ? "推荐回灌 · " : it.Category == "pulled" ? "单机原始备份 · " : "";
+            pcMapInfoLabel.Text = hint + it.Summary;
             pcMapInfoLabel.ForeColor = it.HasGravity ? Theme.Dim : Theme.Warn;
         }
 
-        void RefreshPcMapsAsync()
+        void RefreshPcMapsAsync(string selectPath = null, string switchCategory = null)
         {
             if (pcMapsLoading) return;
             pcMapsLoading = true;
@@ -1844,19 +1847,23 @@ namespace UtkHub
                             if (m == null) continue;
                             double szMb = 0;
                             try { if (m.ContainsKey("sizeMb") && m["sizeMb"] != null) szMb = Convert.ToDouble(m["sizeMb"]); } catch { }
+                            string cat = Api.Str(m, "category");
+                            if (cat.Length == 0) cat = Api.Bool(m, "merged") ? "fused" : "pulled";
+                            string summary = Api.Str(m, "summary");
+                            if (summary.Length == 0) summary = Api.Str(m, "label");
                             items.Add(new PcMapItem
                             {
                                 Path = Api.Str(m, "path"),
                                 Label = Api.Str(m, "label"),
-                                Summary = Api.Str(m, "summary"),
-                                Category = Api.Str(m, "category"),
-                                CategoryLabel = Api.Str(m, "categoryLabel"),
-                                ShortUuid = Api.Str(m, "shortUuid"),
+                                Summary = summary,
+                                Category = cat,
+                                CategoryLabel = Api.Str(m, "categoryLabel").Length > 0 ? Api.Str(m, "categoryLabel") : (cat == "fused" ? "融合" : "单台"),
+                                ShortUuid = Api.Str(m, "shortUuid").Length > 0 ? Api.Str(m, "shortUuid") : (Api.Str(m, "uuid").Length >= 8 ? Api.Str(m, "uuid").Substring(0, 8) : ""),
                                 UpdatedAt = Api.Str(m, "updatedAt"),
                                 MapId = Api.Int(m, "mapId", 0),
                                 Keyframes = Api.Int(m, "keyframes", 0),
                                 Mappoints = Api.Int(m, "mappoints", 0),
-                                HasGravity = Api.Bool(m, "hasGravity"),
+                                HasGravity = m.ContainsKey("hasGravity") ? Api.Bool(m, "hasGravity") : true,
                                 SizeMb = szMb
                             });
                         }
@@ -1865,8 +1872,10 @@ namespace UtkHub
                     {
                         allPcMaps.Clear();
                         allPcMaps.AddRange(items);
+                        if (!string.IsNullOrEmpty(switchCategory))
+                            activeMapCategory = switchCategory;
                         UpdateCategoryButtons();
-                        ApplyMapCategoryFilter();
+                        ApplyMapCategoryFilter(selectPath);
                         pcMapsLoaded = true;
                     });
                 }
@@ -1946,10 +1955,27 @@ namespace UtkHub
             });
         }
 
-        // Start hub_server.py if nothing answers on 19010 yet.
+        // Start hub_server.py if nothing answers on 19010 yet, or restart it if an older stale version is running!
         void EnsureBackend()
         {
-            try { Api.Get("/api/mapbuild", 800); return; } catch { }
+            try
+            {
+                var dev = Api.Get("/api/devices", 800);
+                if (dev != null && Api.Int(dev, "apiVersion", 0) >= 3) return;
+                // Stale older hub_server.py is occupying 19010 -> ask it to shut down & kill any lingering hub_server.py
+                try { Api.Post("/api/shutdown", null, 500); } catch { }
+                try
+                {
+                    var psiKill = new ProcessStartInfo("powershell.exe",
+                        "-NoProfile -WindowStyle Hidden -Command \"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*hub_server.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\"")
+                    { UseShellExecute = false, CreateNoWindow = true };
+                    var kp = Process.Start(psiKill);
+                    if (kp != null) kp.WaitForExit(2000);
+                }
+                catch { }
+                Thread.Sleep(250);
+            }
+            catch { }
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             string script = Path.Combine(dir, "hub_server.py");
             if (!File.Exists(script)) { svcText.Text = "找不到 hub_server.py（要和 UTK-Hub.exe 放在同一个文件夹）"; return; }
@@ -2047,7 +2073,16 @@ namespace UtkHub
                     }
                 }
             }
-            if (!pcMapsLoaded || (wasPcActive && !pcMapActive)) RefreshPcMapsAsync();
+            if (!pcMapsLoaded)
+            {
+                RefreshPcMapsAsync();
+            }
+            else if (wasPcActive && !pcMapActive)
+            {
+                string resPath = pcJob != null ? Api.Str(pcJob, "resultPath") : "";
+                string resCat = pcJob != null ? Api.Str(pcJob, "resultCategory") : "";
+                RefreshPcMapsAsync(resPath.Length > 0 ? resPath : null, resCat.Length > 0 ? resCat : null);
+            }
 
             bool busy = serviceBusy || mapSyncActive || pcMapActive || roomActive || roomStarting;
             string svcBtnTxt = serviceBusy ? "切换中…" : service ? "停止服务" : "启动服务";
