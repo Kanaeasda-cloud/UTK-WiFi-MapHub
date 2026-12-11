@@ -43,6 +43,7 @@ BRIDGE = mapbuild_live.BRIDGE
 APP = BRIDGE / "app" / "UTK-WiFiOnly-App.ps1"
 BRIDGE_API = "http://127.0.0.1:19006"
 PORT = 19010
+API_VERSION = 3
 MAP_BACKUP_ROOT = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "Map Backups"
 FUSED_MAP_DIR = MAP_BACKUP_ROOT / "01-融合地图"
 PULLED_MAP_DIR = MAP_BACKUP_ROOT / "02-单台拉取"
@@ -482,6 +483,7 @@ def devices() -> dict:
     return {
         "service": True, "debug": bool(status.get("debug_log")), "devices": rows,
         "mapSyncReady": bool(status.get("map_sync_host_override") and status.get("debug_log")),
+        "apiVersion": API_VERSION,
     }
 
 
@@ -801,8 +803,16 @@ class PcMapJob:
             "percent": 0,
             "error": "",
             "done": False,
+            "resultPath": "",
+            "resultCategory": "",
             "logs": [],
         }
+
+    def set_result(self, path: Path, category: str):
+        st = dict(self.state)
+        st["resultPath"] = str(path)
+        st["resultCategory"] = category
+        self.state = st
 
     def update(self, text: str, percent: int | None = None, log_line: str | None = None):
         if log_line:
@@ -1033,6 +1043,7 @@ def start_pc_evolve(
         if fusion:
             if len(pulled_dirs) < 2 and safe_push and mode == "evolve":
                 sn0 = pulled_items[0]["device"].get("serial") or pulled_items[0]["device"]["ip"]
+                job.set_result(pulled_dirs[0], "pulled")
                 job.update(
                     f"安全拦截：仅 {len(pulled_dirs)}/{len(pull_targets)} 台拉取成功（{sn0}），已归档到「02-单台拉取」，未执行回灌以防误覆盖其他设备。",
                     100,
@@ -1060,6 +1071,7 @@ def start_pc_evolve(
             if src_cnt < 2:
                 # Don't pollute 01-融合地图 with a 1-tracker non-fused copy!
                 shutil.rmtree(tmp_fused, ignore_errors=True)
+                job.set_result(pulled_dirs[0], "pulled")
                 if safe_push:
                     job.update(
                         f"安全拦截：有效同源地图仅 {src_cnt} 份，单台备份已保存在「02-单台拉取」，未执行回灌。",
@@ -1085,6 +1097,7 @@ def start_pc_evolve(
                     except Exception:
                         pass
                 push_dir = final_fused
+                job.set_result(final_fused, "fused")
 
             conf_score = mres.get("confidence_score")
             conf_txt = f" · 评分 {conf_score}/100" if conf_score is not None else ""
@@ -1154,6 +1167,7 @@ def start_pc_pull(target: str = "all") -> dict:
         pulled = _pull_many_parallel(tracking, batch, job, 0, 98, max_concurrency=10)
         if not pulled:
             raise RuntimeError(f"Wi-Fi 备份失败：0 / {len(tracking)} 台拉取成功。")
+        job.set_result(pulled[0]["dir"], "pulled")
         job.update(
             f"拉取备份完成：成功 {len(pulled)} / {len(tracking)} 台（已归档至 02-单台拉取）",
             100,
@@ -1395,6 +1409,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, start_pc_push(str(body.get("mapDir", "")).strip(), str(body.get("target", "all")).strip()))
         elif self.path == "/api/pc-maps/open-folder":
             self._json(200, open_map_folder(str(body.get("path", "")).strip(), str(body.get("category", "all")).strip()))
+        elif self.path == "/api/shutdown":
+            self._json(200, {"ok": True})
+            threading.Thread(target=lambda: (time.sleep(0.15), os._exit(0)), daemon=True).start()
         elif self.path == "/api/pc-maps/cancel":
             with _lock:
                 if pc_map_active():
