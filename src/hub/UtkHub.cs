@@ -8,6 +8,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -79,57 +80,103 @@ namespace UtkHub
         }
     }
 
+    // Native Windows 11 WinUI 3 / Fluent Design System theme tokens & DWM chrome
     static class Theme
     {
-        public static readonly Color Bg = Color.FromArgb(13, 19, 28);
-        public static readonly Color Panel = Color.FromArgb(23, 31, 44);
-        public static readonly Color Surface = Color.FromArgb(30, 40, 55);
-        public static readonly Color Inset = Color.FromArgb(17, 25, 37);
-        public static readonly Color Line = Color.FromArgb(52, 66, 86);
-        public static readonly Color Text = Color.FromArgb(234, 241, 250);
-        public static readonly Color Dim = Color.FromArgb(160, 175, 196);
-        public static readonly Color Ok = Color.FromArgb(99, 220, 160);
-        public static readonly Color Warn = Color.FromArgb(250, 192, 108);
-        public static readonly Color Bad = Color.FromArgb(252, 136, 142);
-        public static readonly Color Accent = Color.FromArgb(101, 183, 255);
-        public static readonly Color AccentInk = Color.FromArgb(14, 35, 58);
-        public static readonly Color Shake = Color.FromArgb(36, 66, 96);
-        public static readonly Font Normal = new Font("Microsoft YaHei UI", 10f);
+        public static readonly Color Bg = Color.FromArgb(32, 32, 32);           // #202020 Mica Base
+        public static readonly Color Panel = Color.FromArgb(39, 39, 39);        // #272727 Layer Fill
+        public static readonly Color Inset = Color.FromArgb(43, 43, 43);        // #2B2B2B SettingsCard Fill
+        public static readonly Color Surface = Color.FromArgb(53, 53, 53);      // #353535 Control Fill Default
+        public static readonly Color SurfaceHover = Color.FromArgb(62, 62, 62); // #3E3E3E Control Fill Secondary
+        public static readonly Color SurfacePress = Color.FromArgb(46, 46, 46); // #2E2E2E Control Fill Tertiary
+        public static readonly Color Line = Color.FromArgb(58, 58, 58);         // #3A3A3A Card Stroke
+        public static readonly Color ControlBorder = Color.FromArgb(72, 72, 72);// #484848 Control Stroke
+        public static readonly Color Text = Color.FromArgb(243, 243, 243);      // #F3F3F3 Text Primary
+        public static readonly Color Dim = Color.FromArgb(166, 166, 166);       // #A6A6A6 Text Secondary
+        public static readonly Color Ok = Color.FromArgb(108, 203, 95);         // #6CCB5F WinUI Success
+        public static readonly Color Warn = Color.FromArgb(245, 194, 66);       // #F5C242 WinUI Caution
+        public static readonly Color Bad = Color.FromArgb(255, 153, 164);       // #FF99A4 WinUI Critical
+        public static readonly Color Accent = Color.FromArgb(96, 205, 255);     // #60CDFF Win11 Accent Blue
+        public static readonly Color AccentHover = Color.FromArgb(120, 214, 255);
+        public static readonly Color AccentPress = Color.FromArgb(78, 185, 236);
+        public static readonly Color AccentInk = Color.FromArgb(0, 0, 0);       // Pure black on Win11 dark accent
+        public static readonly Color Shake = Color.FromArgb(40, 56, 68);        // Subtle Fluent selection tint
+        public static readonly Color LogBg = Color.FromArgb(28, 28, 28);        // #1C1C1C Console inset
+
+        public static readonly Font Normal = new Font("Microsoft YaHei UI", 9.5f);
         public static readonly Font Small = new Font("Microsoft YaHei UI", 8.5f);
-        public static readonly Font Bold = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
-        public static readonly Font Big = new Font("Microsoft YaHei UI", 15f);
-        public static readonly Font Title = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold);
-        public static readonly Font Section = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold);
+        public static readonly Font Mono = new Font("Consolas", 8.5f);
+        public static readonly Font Bold = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+        public static readonly Font Big = new Font("Microsoft YaHei UI", 13.5f);
+        public static readonly Font Title = new Font("Microsoft YaHei UI", 14.5f, FontStyle.Bold);
+        public static readonly Font Section = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold);
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public static void ApplyWin11Chrome(Form form)
+        {
+            if (form == null) return;
+            Action apply = delegate
+            {
+                try
+                {
+                    if (!form.IsHandleCreated) return;
+                    int dark = 1;
+                    DwmSetWindowAttribute(form.Handle, 20, ref dark, 4);      // DWMWA_USE_IMMERSIVE_DARK_MODE
+                    int round = 2;
+                    DwmSetWindowAttribute(form.Handle, 33, ref round, 4);     // DWMWA_WINDOW_CORNER_PREFERENCE = Round
+                    int caption = 0x00202020;                                 // COLORREF BGR for #202020
+                    DwmSetWindowAttribute(form.Handle, 35, ref caption, 4);   // DWMWA_CAPTION_COLOR
+                }
+                catch { }
+            };
+            form.HandleCreated += delegate { apply(); };
+            if (form.IsHandleCreated) apply();
+        }
+
+        public static Icon CreateAppIcon()
+        {
+            try
+            {
+                using (var bmp = new Bitmap(32, 32))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    FillCard(g, new Rectangle(1, 1, 29, 29), Color.FromArgb(44, 44, 44), ControlBorder, 7);
+                    DrawTracker(g, 3, 3, 26, Accent);
+                    return Icon.FromHandle(bmp.GetHicon());
+                }
+            }
+            catch { return null; }
+        }
 
         public static Button MakeButton(string text, Color back)
         {
-            var b = new Button();
-            b.Text = text;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = back == Accent ? Accent : Line;
-            b.FlatAppearance.MouseOverBackColor = back == Accent ? Color.FromArgb(142, 202, 255) : Shake;
-            b.BackColor = back;
-            b.ForeColor = back == Accent ? AccentInk : Text;
-            b.Font = Normal;
-            b.AutoSize = true;
-            b.Padding = new Padding(5, 2, 5, 2);
-            b.Cursor = Cursors.Hand;
-            return b;
+            return new FluentButton(text, back == Accent, back);
+        }
+
+        public static GraphicsPath RoundedRect(Rectangle rect, int radius)
+        {
+            var path = new GraphicsPath();
+            int d = Math.Min(radius * 2, Math.Min(rect.Width, rect.Height));
+            if (d <= 0) { path.AddRectangle(rect); return path; }
+            path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.Left, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
         }
 
         public static void FillCard(Graphics g, Rectangle rect, Color fill, Color border, int radius)
         {
-            using (var path = new GraphicsPath())
+            if (rect.Width <= 0 || rect.Height <= 0) return;
+            using (var path = RoundedRect(rect, radius))
             {
-                int d = Math.Min(radius * 2, Math.Min(rect.Width, rect.Height));
-                if (d <= 0) return;
-                path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
-                path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
-                path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-                path.AddArc(rect.Left, rect.Bottom - d, d, d, 90, 90);
-                path.CloseFigure();
                 using (var brush = new SolidBrush(fill)) g.FillPath(brush, path);
-                using (var pen = new Pen(border)) g.DrawPath(pen, path);
+                using (var pen = new Pen(border, 1f)) g.DrawPath(pen, path);
             }
         }
 
@@ -146,6 +193,274 @@ namespace UtkHub
                 g.FillEllipse(lens, x + size * .30f, y + size * .46f, d, d);
                 g.FillEllipse(lens, x + size * .56f, y + size * .46f, d, d);
             }
+        }
+    }
+
+    // Authentic WinUI 3 Fluent Button (4px radius, subtle elevation stroke, smooth hover/press/disabled)
+    class FluentButton : Button
+    {
+        public bool IsAccent;
+        bool hovered, pressed;
+
+        public FluentButton(string text, bool accent, Color baseBack)
+        {
+            IsAccent = accent;
+            Text = text;
+            BackColor = baseBack;
+            ForeColor = accent ? Theme.AccentInk : Theme.Text;
+            Font = Theme.Normal;
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            AutoSize = true;
+            Padding = new Padding(10, 4, 10, 4);
+            MinimumSize = new Size(0, 32);
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { pressed = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { pressed = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Bg);
+
+            var rc = new Rectangle(0, 0, Width - 1, Height - 1);
+            bool accentMode = IsAccent || BackColor == Theme.Accent;
+            Color fill, border, ink;
+            if (!Enabled)
+            {
+                fill = Color.FromArgb(44, 44, 44);
+                border = Color.FromArgb(56, 56, 56);
+                ink = Color.FromArgb(110, 110, 110);
+            }
+            else if (accentMode)
+            {
+                fill = pressed ? Theme.AccentPress : hovered ? Theme.AccentHover : Theme.Accent;
+                border = fill;
+                ink = Theme.AccentInk;
+            }
+            else
+            {
+                fill = pressed ? Theme.SurfacePress : hovered ? Theme.SurfaceHover : BackColor;
+                border = hovered ? Color.FromArgb(88, 88, 88) : Theme.ControlBorder;
+                ink = ForeColor;
+            }
+
+            Theme.FillCard(g, rc, fill, border, 4);
+            if (Enabled && !pressed && !accentMode)
+            {
+                // Subtle WinUI 3 top elevation highlight
+                using (var hi = new Pen(Color.FromArgb(30, 255, 255, 255), 1f))
+                    g.DrawLine(hi, 4, 1, Width - 5, 1);
+            }
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height), ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
+    // Authentic WinUI 3 Pivot Tab with 3px rounded bottom accent indicator pill
+    class FluentPivotButton : Button
+    {
+        bool active, hovered;
+        public bool Active { get { return active; } set { if (active != value) { active = value; Invalidate(); } } }
+
+        public FluentPivotButton(string text)
+        {
+            Text = text;
+            Font = Theme.Normal;
+            AutoSize = true;
+            Padding = new Padding(8, 4, 8, 8);
+            MinimumSize = new Size(0, 34);
+            Cursor = Cursors.Hand;
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Panel);
+            if (hovered && !active)
+                Theme.FillCard(g, new Rectangle(0, 0, Width - 1, Height - 4), Color.FromArgb(48, 48, 48), Color.FromArgb(48, 48, 48), 4);
+            Color ink = active ? Theme.Text : hovered ? Color.FromArgb(220, 220, 220) : Theme.Dim;
+            Font f = active ? Theme.Bold : Theme.Normal;
+            TextRenderer.DrawText(g, Text, f, new Rectangle(0, 0, Width, Height - 4), ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            if (active)
+            {
+                int barW = Math.Max(20, Width - 22);
+                int barX = (Width - barW) / 2;
+                using (var path = Theme.RoundedRect(new Rectangle(barX, Height - 4, barW, 3), 2))
+                using (var b = new SolidBrush(Theme.Accent))
+                    g.FillPath(b, path);
+            }
+        }
+    }
+
+    // Authentic WinUI 3 Pill ToggleSwitch (40x20px pill + animated-feel thumb + text label)
+    class FluentToggleSwitch : Control
+    {
+        bool isChecked;
+        bool hovered;
+        public event EventHandler CheckedChanged;
+
+        public bool Checked
+        {
+            get { return isChecked; }
+            set
+            {
+                if (isChecked == value) return;
+                isChecked = value;
+                Invalidate();
+                if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
+            }
+        }
+
+        public FluentToggleSwitch()
+        {
+            Font = Theme.Normal;
+            ForeColor = Theme.Text;
+            Cursor = Cursors.Hand;
+            Height = 26;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            var sz = TextRenderer.MeasureText(Text + "  开", Font);
+            return new Size(44 + sz.Width + 14, 26);
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            if (AutoSize) Size = GetPreferredSize(Size.Empty);
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hovered = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnClick(EventArgs e)
+        {
+            if (Enabled) Checked = !Checked;
+            base.OnClick(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Inset);
+
+            int py = (Height - 20) / 2;
+            var pill = new Rectangle(0, py, 40, 20);
+            if (isChecked)
+            {
+                Color fill = !Enabled ? Color.FromArgb(62, 76, 84) : hovered ? Theme.AccentHover : Theme.Accent;
+                using (var p = Theme.RoundedRect(pill, 10))
+                using (var b = new SolidBrush(fill))
+                    g.FillPath(b, p);
+                using (var tb = new SolidBrush(Theme.AccentInk))
+                    g.FillEllipse(tb, 23, py + 4, 12, 12);
+            }
+            else
+            {
+                Color fill = hovered ? Color.FromArgb(58, 58, 58) : Color.FromArgb(40, 40, 40);
+                Color border = !Enabled ? Color.FromArgb(74, 74, 74) : Color.FromArgb(148, 148, 148);
+                Theme.FillCard(g, pill, fill, border, 10);
+                using (var tb = new SolidBrush(!Enabled ? Color.FromArgb(100, 100, 100) : Color.FromArgb(210, 210, 210)))
+                    g.FillEllipse(tb, 4, py + 4, 12, 12);
+            }
+            string lbl = Text + (Text.Length > 0 ? "  " : "") + (isChecked ? "开" : "关");
+            TextRenderer.DrawText(g, lbl, Font, new Rectangle(48, 0, Math.Max(1, Width - 48), Height),
+                Enabled ? ForeColor : Color.FromArgb(115, 115, 115),
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+    }
+
+    // Authentic WinUI 3 Thin 4px Rounded ProgressBar
+    class FluentProgressBar : Control
+    {
+        int val;
+        public int Minimum = 0;
+        public int Maximum = 100;
+        public int Value
+        {
+            get { return val; }
+            set { int v = Math.Max(Minimum, Math.Min(Maximum, value)); if (val != v) { val = v; Invalidate(); } }
+        }
+
+        public FluentProgressBar()
+        {
+            Height = 6;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Inset);
+            int ty = (Height - 4) / 2;
+            using (var track = Theme.RoundedRect(new Rectangle(0, ty, Math.Max(1, Width - 1), 4), 2))
+            using (var tb = new SolidBrush(Color.FromArgb(64, 64, 64)))
+                g.FillPath(tb, track);
+            if (val > Minimum && Maximum > Minimum)
+            {
+                int fw = Math.Max(6, (int)((Width - 1) * (double)(val - Minimum) / (Maximum - Minimum)));
+                using (var fill = Theme.RoundedRect(new Rectangle(0, ty, fw, 4), 2))
+                using (var fb = new SolidBrush(Theme.Accent))
+                    g.FillPath(fb, fill);
+            }
+        }
+    }
+
+    // Rounded WinUI 3 SettingsCard TableLayoutPanel (6px radius + 1px hairline border)
+    class FluentCardTable : TableLayoutPanel
+    {
+        public FluentCardTable()
+        {
+            DoubleBuffered = true;
+            BackColor = Theme.Inset;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(Theme.Line, 1f))
+            using (var path = Theme.RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 6))
+                g.DrawPath(pen, path);
+        }
+    }
+
+    class FluentCardFlow : FlowLayoutPanel
+    {
+        public FluentCardFlow()
+        {
+            DoubleBuffered = true;
+            BackColor = Theme.Inset;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(Theme.Line, 1f))
+            using (var path = Theme.RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 6))
+                g.DrawPath(pen, path);
         }
     }
 
@@ -328,6 +643,7 @@ namespace UtkHub
         public MapSyncDialog(IEnumerable<TrackerRow> trackers)
         {
             Text = "地图互传";
+            Theme.ApplyWin11Chrome(this);
             ClientSize = new Size(520, 225);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -444,6 +760,7 @@ namespace UtkHub
         public CalibrationDialog(TrackerRow source, IEnumerable<TrackerRow> trackers, bool canDistribute)
         {
             Text = "房间校准";
+            Theme.ApplyWin11Chrome(this);
             ClientSize = new Size(475, 330);
             StartPosition = FormStartPosition.CenterParent;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -512,6 +829,7 @@ namespace UtkHub
         public UsbConfigDialog()
         {
             Text = "USB 写入 / 换机配置";
+            Theme.ApplyWin11Chrome(this);
             BackColor = Theme.Panel; ForeColor = Theme.Text; Font = Theme.Normal;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false;
@@ -758,18 +1076,18 @@ namespace UtkHub
         readonly Label svcText = new Label();
         readonly Panel svcDot = new Panel();
         readonly Button btnSvcToggle, btnOffAll, btnMb, btnMbCancel, btnSync, btnUsb;
-        readonly Button tabMapBtn, tabScanBtn;
+        readonly FluentPivotButton tabMapBtn, tabScanBtn;
         readonly Panel mapHubPanel = new Panel();
         readonly TableLayoutPanel scanPanel = new TableLayoutPanel();
-        readonly CheckBox chkFusion = new CheckBox();
-        readonly CheckBox chkVrAutoLaunch = new CheckBox();
+        readonly FluentToggleSwitch chkFusion = new FluentToggleSwitch();
+        readonly FluentToggleSwitch chkVrAutoLaunch = new FluentToggleSwitch();
         readonly Button btnVrOverlayToggle;
         readonly Label vrOverlayStatus = new Label();
         readonly Button btnFusionToggle, btnEvolve, btnPcCancel, btnPcRefresh, btnPcPush, btnPcPull;
         readonly ComboBox pcMapCombo = new ComboBox();
         readonly ComboBox pcTargetCombo = new ComboBox();
         readonly Label pcStatusLabel = new Label();
-        readonly ProgressBar pcProgress = new ProgressBar();
+        readonly FluentProgressBar pcProgress = new FluentProgressBar();
         readonly TextBox pcLogBox = new TextBox();
         readonly List<string> pcMapPaths = new List<string>();
         readonly List<string> pcTargetIps = new List<string>();
@@ -797,9 +1115,12 @@ namespace UtkHub
             BackColor = Theme.Bg;
             ForeColor = Theme.Text;
             Font = Theme.Normal;
-            ClientSize = new Size(1180, 680);
+            ClientSize = new Size(1160, 680);
             MinimumSize = new Size(920, 540);
             StartPosition = FormStartPosition.CenterScreen;
+            Theme.ApplyWin11Chrome(this);
+            var appIcon = Theme.CreateAppIcon();
+            if (appIcon != null) Icon = appIcon;
 
             // top bar (clean & minimal)
             var top = new FlowLayoutPanel();
@@ -847,36 +1168,37 @@ namespace UtkHub
             };
             top.Controls.AddRange(new Control[] { brand, title, svcDot, svcText, btnSvcToggle, btnUsb, btnOffAll });
 
-            // left: trackers
-            var left = new TableLayoutPanel { BackColor = Theme.Panel, Padding = new Padding(16), ColumnCount = 1, RowCount = 3 };
-            left.RowStyles.Add(new RowStyle(SizeType.Absolute, 41));
+            // left: trackers (WinUI 3 Layer card)
+            var left = new FluentCardTable { BackColor = Theme.Panel, Padding = new Padding(16), ColumnCount = 1, RowCount = 3 };
+            left.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
             left.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            left.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-            var trackerTitle = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-            var lt = new Label { Text = "追踪器", Font = Theme.Section, AutoSize = true, Margin = new Padding(0, 3, 12, 0) };
-            countLabel.AutoSize = true; countLabel.ForeColor = Theme.Dim; countLabel.Margin = new Padding(0, 8, 0, 0);
+            left.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            var trackerTitle = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Panel };
+            var lt = new Label { Text = "设备", Font = Theme.Section, AutoSize = true, Margin = new Padding(0, 3, 12, 0) };
+            countLabel.AutoSize = true; countLabel.ForeColor = Theme.Dim; countLabel.Font = Theme.Small; countLabel.Margin = new Padding(0, 7, 0, 0);
             trackerTitle.Controls.AddRange(new Control[] { lt, countLabel });
-            var trackerScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
+            var trackerScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty, BackColor = Theme.Panel };
             trackerScroll.Controls.Add(list);
             trackerScroll.Resize += delegate { list.Width = Math.Max(1, trackerScroll.ClientSize.Width); };
             list.RowAction += OnRowAction;
-            var hint = new Label { Text = "轻晃设备可在列表中定位它。待机时短按电源键唤醒。",
+            var hint = new Label { Text = "晃动设备可在列表高亮定位，待机时短按电源键唤醒",
                 ForeColor = Theme.Dim, Font = Theme.Small, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
             left.Controls.Add(trackerTitle, 0, 0);
             left.Controls.Add(trackerScroll, 0, 1);
             left.Controls.Add(hint, 0, 2);
 
-            // right container with 2 clean tabs: 地图管理 (default) | 重新扫描
-            var rightHost = new TableLayoutPanel { BackColor = Theme.Panel, Padding = new Padding(16), ColumnCount = 1, RowCount = 2 };
-            rightHost.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            // right container with clean WinUI 3 Pivot navigation: 地图管理 | 房间扫描
+            var rightHost = new FluentCardTable { BackColor = Theme.Panel, Padding = new Padding(16), ColumnCount = 1, RowCount = 2 };
+            rightHost.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
             rightHost.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var tabBar = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Panel };
-            tabMapBtn = Theme.MakeButton("地图管理与融合", Theme.Accent);
-            tabScanBtn = Theme.MakeButton("重新扫描房间", Theme.Surface);
-            tabMapBtn.Margin = new Padding(0, 2, 8, 0);
-            tabScanBtn.Margin = new Padding(0, 2, 8, 0);
+            tabMapBtn = new FluentPivotButton("地图管理");
+            tabScanBtn = new FluentPivotButton("房间扫描");
+            tabMapBtn.Margin = new Padding(0, 0, 10, 0);
+            tabScanBtn.Margin = new Padding(0, 0, 14, 0);
             btnSync = Theme.MakeButton("点对点互传", Theme.Surface);
+            btnSync.Font = Theme.Small;
             btnSync.Margin = new Padding(0, 2, 0, 0);
             btnSync.Enabled = false;
             btnSync.Click += delegate
@@ -892,7 +1214,7 @@ namespace UtkHub
 
             var tabBody = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Panel };
 
-            // === TAB 1: Map Hub & Fusion (Clean Daily View) ===
+            // === TAB 1: Map Hub & Fusion (WinUI 3 SettingsCard stack) ===
             mapHubPanel.Dock = DockStyle.Fill;
             mapHubPanel.BackColor = Theme.Panel;
             var hubLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, BackColor = Theme.Panel, Margin = Padding.Empty };
@@ -901,57 +1223,58 @@ namespace UtkHub
             hubLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             hubLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            // Card 0: SteamVR Dashboard Overlay & Continuous Calibration toggle
-            var cardVr = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Padding = new Padding(12, 8, 12, 8), Margin = new Padding(0, 4, 0, 8) };
-            var vrTitle = new Label { Text = "SteamVR 仪表盘与持续校准", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 6, 10, 0) };
-            btnVrOverlayToggle = Theme.MakeButton("启动 VR 仪表盘", Theme.Accent);
+            // Card 0: SteamVR Dashboard Overlay
+            var cardVr = new FluentCardFlow { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Padding = new Padding(14, 10, 14, 10), Margin = new Padding(0, 4, 0, 8) };
+            var vrTitle = new Label { Text = "SteamVR 控制台", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 6, 12, 0) };
+            btnVrOverlayToggle = Theme.MakeButton("启动控制台", Theme.Surface);
             btnVrOverlayToggle.Font = Theme.Small;
-            chkVrAutoLaunch.Text = "随 SteamVR 自启动";
+            chkVrAutoLaunch.Text = "随 SteamVR 启动";
             chkVrAutoLaunch.Checked = true;
             chkVrAutoLaunch.AutoSize = true;
             chkVrAutoLaunch.ForeColor = Theme.Text;
             chkVrAutoLaunch.Font = Theme.Small;
-            chkVrAutoLaunch.Margin = new Padding(8, 6, 8, 0);
+            chkVrAutoLaunch.Margin = new Padding(10, 4, 10, 0);
             vrOverlayStatus.Text = "未启动";
             vrOverlayStatus.ForeColor = Theme.Dim;
             vrOverlayStatus.Font = Theme.Small;
             vrOverlayStatus.AutoSize = true;
-            vrOverlayStatus.Margin = new Padding(4, 6, 0, 0);
+            vrOverlayStatus.Margin = new Padding(2, 7, 0, 0);
             btnVrOverlayToggle.Click += delegate { ToggleVrOverlay(); };
             chkVrAutoLaunch.Click += delegate { ToggleVrAutoLaunch(); };
             cardVr.Controls.AddRange(new Control[] { vrTitle, btnVrOverlayToggle, chkVrAutoLaunch, vrOverlayStatus });
 
-            // Card 1: One-click map evolution & fusion
-            var card1 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 4, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 4, 0, 10) };
-            var c1Title = new Label { Text = "一键更新地图（免 USB · 免重扫）", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 6) };
-            var c1Row1 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = new Padding(0, 0, 0, 6) };
-            btnEvolve = Theme.MakeButton("一键拉取、融合并灌回全部设备", Theme.Accent);
-            btnEvolve.Padding = new Padding(12, 5, 12, 5);
+            // Card 1: Map Update & Fusion
+            var card1 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 4, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 8) };
+            var c1Title = new Label { Text = "地图更新", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+            var c1Row1 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
+            btnEvolve = Theme.MakeButton("拉取、融合并同步全部设备", Theme.Accent);
+            btnEvolve.Padding = new Padding(14, 5, 14, 5);
             btnPcCancel = Theme.MakeButton("取消", Theme.Surface);
             btnPcCancel.Enabled = false;
             c1Row1.Controls.AddRange(new Control[] { btnEvolve, btnPcCancel });
 
-            var c1Row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = new Padding(0, 0, 0, 6) };
-            chkFusion.Text = "启用多台地图融合（合并多视角，提升定位可信度）";
-            chkFusion.Checked = true; // 默认勾选
+            var c1Row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
+            chkFusion.Text = "多台地图融合";
+            chkFusion.Checked = true; // 默认开启
             chkFusion.AutoSize = true;
             chkFusion.ForeColor = Theme.Text;
-            chkFusion.Margin = new Padding(2, 6, 10, 0);
+            chkFusion.Margin = new Padding(0, 2, 12, 0);
+            var fusionHint = new Label { Text = "合并多台视角，提升定位稳定度", ForeColor = Theme.Dim, Font = Theme.Small, AutoSize = true, Margin = new Padding(0, 6, 10, 0) };
             btnFusionToggle = Theme.MakeButton("关闭融合", Theme.Surface);
             btnFusionToggle.Font = Theme.Small;
+            btnFusionToggle.Visible = false; // WinUI ToggleSwitch provides direct ON/OFF control
             btnFusionToggle.Click += delegate { chkFusion.Checked = !chkFusion.Checked; };
             chkFusion.CheckedChanged += delegate { SyncFusionUi(); };
-            c1Row2.Controls.AddRange(new Control[] { chkFusion, btnFusionToggle });
+            c1Row2.Controls.AddRange(new Control[] { chkFusion, fusionHint });
 
-            var c1Row3 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
-            pcStatusLabel.Text = "就绪：平时玩完点一下即可把多台视角合入同一张高可信度地图。";
+            var c1Row3 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 2, BackColor = Theme.Inset, Margin = Padding.Empty };
+            pcStatusLabel.Text = "就绪";
             pcStatusLabel.ForeColor = Theme.Dim;
             pcStatusLabel.Font = Theme.Small;
             pcStatusLabel.AutoSize = true;
-            pcStatusLabel.Margin = new Padding(0, 2, 0, 6);
+            pcStatusLabel.Margin = new Padding(0, 0, 0, 6);
             pcProgress.Dock = DockStyle.Fill;
-            pcProgress.Height = 8;
-            pcProgress.Style = ProgressBarStyle.Continuous;
+            pcProgress.Height = 6;
             pcProgress.Minimum = 0; pcProgress.Maximum = 100; pcProgress.Value = 0;
             c1Row3.Controls.Add(pcStatusLabel, 0, 0);
             c1Row3.Controls.Add(pcProgress, 0, 1);
@@ -961,25 +1284,25 @@ namespace UtkHub
             card1.Controls.Add(c1Row2, 0, 2);
             card1.Controls.Add(c1Row3, 0, 3);
 
-            // Card 2: PC Map Library (Wi-Fi Pull / Push)
-            var card2 = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 3, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 10) };
-            var c2Title = new Label { Text = "电脑地图库（随时 Wi-Fi 灌图或备份）", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 6) };
-            var c2Row1 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = new Padding(0, 0, 0, 6) };
+            // Card 2: Local Map Library
+            var card2 = new FluentCardTable { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 3, BackColor = Theme.Inset, Padding = new Padding(14), Margin = new Padding(0, 0, 0, 8) };
+            var c2Title = new Label { Text = "本地地图库", Font = Theme.Bold, ForeColor = Theme.Text, AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
+            var c2Row1 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = new Padding(0, 0, 0, 8) };
             pcMapCombo.DropDownStyle = ComboBoxStyle.DropDownList;
             pcMapCombo.Width = 430; pcMapCombo.Font = Theme.Small;
             pcMapCombo.BackColor = Theme.Surface; pcMapCombo.ForeColor = Theme.Text; pcMapCombo.FlatStyle = FlatStyle.Flat;
-            pcMapCombo.Margin = new Padding(0, 5, 6, 0);
+            pcMapCombo.Margin = new Padding(0, 4, 8, 0);
             btnPcRefresh = Theme.MakeButton("刷新", Theme.Surface);
             btnPcRefresh.Font = Theme.Small;
             c2Row1.Controls.AddRange(new Control[] { pcMapCombo, btnPcRefresh });
 
-            var c2Row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = Padding.Empty };
-            var tgtLbl = new Label { Text = "灌入目标", AutoSize = true, ForeColor = Theme.Dim, Font = Theme.Small, Margin = new Padding(0, 8, 6, 0) };
+            var c2Row2 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Theme.Inset, Margin = Padding.Empty };
+            var tgtLbl = new Label { Text = "目标", AutoSize = true, ForeColor = Theme.Dim, Font = Theme.Small, Margin = new Padding(0, 8, 8, 0) };
             pcTargetCombo.DropDownStyle = ComboBoxStyle.DropDownList;
-            pcTargetCombo.Width = 175; pcTargetCombo.Font = Theme.Small;
+            pcTargetCombo.Width = 180; pcTargetCombo.Font = Theme.Small;
             pcTargetCombo.BackColor = Theme.Surface; pcTargetCombo.ForeColor = Theme.Text; pcTargetCombo.FlatStyle = FlatStyle.Flat;
-            pcTargetCombo.Margin = new Padding(0, 5, 8, 0);
-            btnPcPush = Theme.MakeButton("Wi-Fi 灌入", Theme.Accent);
+            pcTargetCombo.Margin = new Padding(0, 4, 8, 0);
+            btnPcPush = Theme.MakeButton("Wi-Fi 灌入", Theme.Surface);
             btnPcPull = Theme.MakeButton("仅拉取备份", Theme.Surface);
             c2Row2.Controls.AddRange(new Control[] { tgtLbl, pcTargetCombo, btnPcPush, btnPcPull });
 
@@ -987,18 +1310,18 @@ namespace UtkHub
             card2.Controls.Add(c2Row1, 0, 1);
             card2.Controls.Add(c2Row2, 0, 2);
 
-            // Card 3: Clean Live Log
-            var card3 = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Theme.Inset, Padding = new Padding(12), Margin = Padding.Empty };
+            // Card 3: Output Log
+            var card3 = new FluentCardTable { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Theme.Inset, Padding = new Padding(12), Margin = Padding.Empty };
             card3.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
             card3.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var c3Title = new Label { Text = "执行记录", Font = Theme.Small, ForeColor = Theme.Dim, Dock = DockStyle.Fill };
+            var c3Title = new Label { Text = "日志", Font = Theme.Small, ForeColor = Theme.Dim, Dock = DockStyle.Fill };
             pcLogBox.Multiline = true;
             pcLogBox.ReadOnly = true;
             pcLogBox.ScrollBars = ScrollBars.Vertical;
             pcLogBox.BorderStyle = BorderStyle.None;
-            pcLogBox.BackColor = Theme.Bg;
+            pcLogBox.BackColor = Theme.LogBg;
             pcLogBox.ForeColor = Theme.Dim;
-            pcLogBox.Font = Theme.Small;
+            pcLogBox.Font = Theme.Mono;
             pcLogBox.Dock = DockStyle.Fill;
             pcLogBox.Text = "暂无记录。";
             card3.Controls.Add(c3Title, 0, 0);
@@ -1155,12 +1478,8 @@ namespace UtkHub
         {
             mapHubPanel.Visible = showMapHub;
             scanPanel.Visible = !showMapHub;
-            tabMapBtn.BackColor = showMapHub ? Theme.Accent : Theme.Surface;
-            tabMapBtn.ForeColor = showMapHub ? Theme.AccentInk : Theme.Text;
-            tabMapBtn.FlatAppearance.BorderColor = showMapHub ? Theme.Accent : Theme.Line;
-            tabScanBtn.BackColor = !showMapHub ? Theme.Accent : Theme.Surface;
-            tabScanBtn.ForeColor = !showMapHub ? Theme.AccentInk : Theme.Text;
-            tabScanBtn.FlatAppearance.BorderColor = !showMapHub ? Theme.Accent : Theme.Line;
+            tabMapBtn.Active = showMapHub;
+            tabScanBtn.Active = !showMapHub;
         }
 
         string FindVrOverlayExe()
@@ -1187,13 +1506,16 @@ namespace UtkHub
             bool steamVr = Process.GetProcessesByName("vrserver").Length > 0;
             string exe = FindVrOverlayExe();
             btnVrOverlayToggle.Enabled = exe != null;
-            string btnTxt = running ? "关闭 VR 仪表盘" : "启动 VR 仪表盘";
+            string btnTxt = running ? "关闭控制台" : "启动控制台";
             if (btnVrOverlayToggle.Text != btnTxt) btnVrOverlayToggle.Text = btnTxt;
-            btnVrOverlayToggle.BackColor = running ? Color.FromArgb(26, 68, 52) : Theme.Accent;
-            btnVrOverlayToggle.ForeColor = running ? Theme.Ok : Theme.AccentInk;
+            var fb = btnVrOverlayToggle as FluentButton;
+            if (fb != null) fb.IsAccent = false;
+            btnVrOverlayToggle.BackColor = running ? Color.FromArgb(40, 62, 46) : Theme.Surface;
+            btnVrOverlayToggle.ForeColor = running ? Theme.Ok : Theme.Text;
+            btnVrOverlayToggle.Invalidate();
             string stTxt = exe == null ? "未找到 UtkVrOverlay.exe"
-                : running ? "运行中（在 SteamVR 底部栏点图标打开）"
-                : steamVr ? "SteamVR 已运行 · 点左侧启动" : "等待 SteamVR 启动";
+                : running ? "运行中"
+                : steamVr ? "SteamVR 已就绪" : "等待 SteamVR";
             if (vrOverlayStatus.Text != stTxt) vrOverlayStatus.Text = stTxt;
             vrOverlayStatus.ForeColor = running ? Theme.Ok : steamVr ? Theme.Accent : Theme.Dim;
         }
@@ -1249,7 +1571,7 @@ namespace UtkHub
         {
             bool on = chkFusion.Checked;
             btnFusionToggle.Text = on ? "关闭融合" : "开启融合";
-            btnEvolve.Text = on ? "一键拉取、融合并灌回全部设备" : "一键同步全部设备（不融合）";
+            btnEvolve.Text = on ? "拉取、融合并同步全部设备" : "同步全部设备（不融合）";
         }
 
         void RefreshPcMapsAsync()
@@ -1501,8 +1823,8 @@ namespace UtkHub
             list.Invalidate();
             btnSync.Enabled = mapDistributionReady && !busy && online >= 2;
             btnEvolve.Enabled = mapDistributionReady && !busy && trackingCount >= 1;
-            string nextEvolveText = (chkFusion.Checked ? "一键拉取、融合并灌回" : "一键同步全部设备（不融合）")
-                + (total > 0 ? "（" + trackingCount + "/" + total + "台就绪）" : "");
+            string nextEvolveText = (chkFusion.Checked ? "拉取、融合并同步全部设备" : "同步全部设备（不融合）")
+                + (total > 0 ? "  (" + trackingCount + "/" + total + ")" : "");
             if (btnEvolve.Text != nextEvolveText) btnEvolve.Text = nextEvolveText;
             btnPcPull.Enabled = !busy && trackingCount >= 1;
             btnPcPush.Enabled = mapDistributionReady && !busy && online >= 1 && pcMapPaths.Count > 0;
