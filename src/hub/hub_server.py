@@ -44,6 +44,8 @@ APP = BRIDGE / "app" / "UTK-WiFiOnly-App.ps1"
 BRIDGE_API = "http://127.0.0.1:19006"
 PORT = 19010
 MAP_BACKUP_ROOT = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "Map Backups"
+FUSED_MAP_DIR = MAP_BACKUP_ROOT / "01-融合地图"
+PULLED_MAP_DIR = MAP_BACKUP_ROOT / "02-单台拉取"
 
 _lock = threading.Lock()
 _room = None
@@ -684,12 +686,43 @@ def pc_map_active() -> bool:
     return _pc_map_job is not None and _pc_map_job.state.get("active", False)
 
 
-def list_pc_maps() -> list[dict]:
+def _classify_map_folder(folder: Path, manifest: dict) -> tuple[str, str, str]:
+    """Classify a saved map directory into ('fused' | 'pulled' | 'legacy', cn_label, serial_hint)."""
+    rel_parts = [p.lower() for p in folder.relative_to(MAP_BACKUP_ROOT).parts]
+    cat = str(manifest.get("category") or "").strip().lower()
+    src_merged = int(manifest.get("sources_merged") or 0)
+    serial = str(manifest.get("source_serial") or "").strip()
+    if not serial and folder.name.upper().startswith("FA") and len(folder.name) >= 10:
+        serial = folder.name
+
+    if cat in ("fused", "pulled", "legacy"):
+        pass
+    elif any("01-融合地图" in p for p in rel_parts) or src_merged >= 2 or "merged" in folder.name.lower():
+        cat = "fused"
+    elif "fused" in folder.name.lower():
+        cat = "fused" if src_merged != 1 else "pulled"
+    elif any(p in ("02-单台拉取", "pulled") or p.startswith("wifi-pull-") for p in rel_parts) or serial:
+        cat = "pulled"
+    else:
+        cat = "legacy"
+
+    if cat == "fused":
+        n = max(1, src_merged) if src_merged else 2
+        return "fused", f"融合({n}台)", serial
+    if cat == "pulled":
+        return "pulled", f"单台({serial[-4:]})" if serial else "单台拉取", serial
+    return "legacy", "历史备份", serial
+
+
+def list_pc_maps(category_filter: str = "all") -> list[dict]:
     if not MAP_BACKUP_ROOT.is_dir():
         return []
     found: list[dict] = []
     for gen in MAP_BACKUP_ROOT.rglob("general.db"):
         folder = gen.parent
+        # Skip hidden staging directories
+        if any(part.startswith(".") for part in folder.relative_to(MAP_BACKUP_ROOT).parts):
+            continue
         try:
             meta = pc_map_merger.read_map_meta(folder)
         except Exception:
@@ -701,32 +734,58 @@ def list_pc_maps() -> list[dict]:
                 manifest = json.loads(mf.read_text(encoding="utf-8"))
             except Exception:
                 manifest = {}
-        merged = bool(manifest.get("sources_merged", 0) >= 2 or "merged" in folder.name.lower() or "fused" in folder.name.lower())
+
+        cat, tag, serial = _classify_map_folder(folder, manifest)
+        if category_filter and category_filter != "all" and cat != category_filter:
+            continue
+
         total_bytes = sum(
             p.stat().st_size for p in (meta["general_db"], meta["map_db"], meta["kf_db"]) if p.is_file()
         )
         mtime = max(p.stat().st_mtime for p in (meta["general_db"], meta["map_db"], meta["kf_db"]))
         rel = str(folder.relative_to(MAP_BACKUP_ROOT))
-        tag = f"融合({manifest.get('sources_merged', 2)}台)" if merged else "单台"
-        label = f"地图 {meta['map_id']} · {tag} · {meta['good_kfs']}帧/{meta['good_mps']}点 · {time.strftime('%m-%d %H:%M', time.localtime(mtime))}"
+        has_gravity = (folder / "gravity_info.bin").is_file()
+        conf = manifest.get("confidence_score")
+        conf_str = f" · 评分{conf}" if conf is not None else ""
+        src_serials = manifest.get("source_serials") if isinstance(manifest.get("source_serials"), list) else ([serial] if serial else [])
+        short_uuid = meta["uuid"][:8] if meta["uuid"] else "无"
+        time_short = time.strftime("%m-%d %H:%M", time.localtime(mtime))
+        label = f"[{tag}] 地图 {meta['map_id']} · {meta['good_kfs']}帧/{meta['good_mps']}点{conf_str} · {time_short}"
+        grav_tag = "重力✓" if has_gravity else "无重力(默认)"
+        summary = f"地图 {meta['map_id']} · {tag} · {meta['good_kfs']}帧/{meta['good_mps']}点{conf_str} · {grav_tag} · UUID {short_uuid}…"
         found.append(
             {
                 "path": str(folder),
                 "rel": rel,
                 "label": label,
+                "summary": summary,
+                "category": cat,
+                "categoryLabel": tag,
+                "serial": serial,
+                "sourceSerials": src_serials,
                 "mapId": meta["map_id"],
                 "uuid": meta["uuid"],
+                "shortUuid": short_uuid,
+                "createSysTime": meta.get("create_sys_time", ""),
                 "keyframes": meta["good_kfs"],
                 "mappoints": meta["good_mps"],
-                "merged": merged,
+                "confidence": conf,
+                "hasGravity": has_gravity,
+                "merged": cat == "fused",
                 "sourcesMerged": int(manifest.get("sources_merged", 1)),
                 "sizeMb": round(total_bytes / (1024 * 1024), 1),
                 "updatedAt": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)),
                 "mtime": mtime,
             }
         )
+
+    # Sort newest first; guarantee fused maps are never crowded out by dozens of single-tracker pulls
     found.sort(key=lambda x: x["mtime"], reverse=True)
-    return found[:30]
+    fused_items = [x for x in found if x["category"] == "fused"][:50]
+    other_items = [x for x in found if x["category"] != "fused"][:70]
+    combined = fused_items + other_items
+    combined.sort(key=lambda x: x["mtime"], reverse=True)
+    return combined[:120]
 
 
 class PcMapJob:
@@ -794,9 +853,12 @@ def _pull_many_parallel(
     pct_start: int,
     pct_end: int,
     max_concurrency: int = 10,
-) -> list[Path]:
-    """Pull maps from up to max_concurrency trackers in parallel over Wi-Fi."""
-    pulled_dirs: list[Path] = []
+) -> list[dict]:
+    """Pull maps from up to max_concurrency trackers in parallel over Wi-Fi.
+
+    Returns a list of {"device": d, "dir": out_dir, "meta": res} for every tracker that succeeded.
+    """
+    pulled_items: list[dict] = []
     done_cnt = 0
     total = max(1, len(targets))
 
@@ -823,7 +885,18 @@ def _pull_many_parallel(
                 )
                 try:
                     res = await pc_map_puller.pull_map_from_tracker(ip, out_dir)
-                    pulled_dirs.append(out_dir)
+                    # Tag pulled manifest with explicit category & source serial for clean classification
+                    mf = out_dir / "manifest.json"
+                    if mf.is_file():
+                        try:
+                            mdata = json.loads(mf.read_text(encoding="utf-8"))
+                            mdata["category"] = "pulled"
+                            mdata["source_serial"] = sn
+                            mdata["source_ip"] = ip
+                            mf.write_text(json.dumps(mdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        except Exception:
+                            pass
+                    pulled_items.append({"device": d, "dir": out_dir, "meta": res})
                     done_cnt += 1
                     job.update(
                         f"并发拉取中（已完成 {done_cnt}/{total}）：{sn} 地图 {res['map_id']}",
@@ -835,13 +908,13 @@ def _pull_many_parallel(
                     job.update(
                         f"并发拉取中（{done_cnt}/{total}），跳过 {sn}",
                         pct_start + int(done_cnt * (pct_end - pct_start) / total),
-                        f"跳过 {sn}：{exc}",
+                        f"拉取失败跳过 {sn}：{exc}",
                     )
 
         await asyncio.gather(*(_one(d, i) for i, d in enumerate(targets)))
 
     asyncio.run(_runner())
-    return pulled_dirs
+    return pulled_items
 
 
 def _push_many_parallel(
@@ -853,9 +926,19 @@ def _push_many_parallel(
     pct_end: int,
     max_concurrency: int = 10,
 ) -> int:
-    """Push one map to up to max_concurrency trackers simultaneously over Wi-Fi."""
+    """Push one strictly-verified map to up to max_concurrency trackers simultaneously over Wi-Fi."""
     if not targets:
         return 0
+
+    # Hard pre-push verification: integrity check + map_id match + SHA-256 checksums!
+    job.update(f"回灌前校验地图 {map_id} 完整性与哈希…", pct_start, f"回灌前校验 {map_dir.name}")
+    ver_id, ver_uuid, _g, _m, _k = pc_map_server.inspect_map_dir(map_dir, verify_integrity=True)
+    if ver_id != map_id:
+        raise RuntimeError(f"回灌中止：期望地图 {map_id}，实际目录为地图 {ver_id}，防错拦截！")
+    has_grav = (map_dir / "gravity_info.bin").is_file()
+    if not has_grav:
+        job.update(f"提示：该地图缺少 gravity_info.bin，将使用默认重力参数。", pct_start, "警告：缺少 gravity_info.bin，使用默认模板")
+
     by_ip = {d["ip"]: (d.get("serial") or d["ip"]) for d in targets}
     listen_ip = _detect_bridge_ip_for(targets[0]["ip"])
     ips = [d["ip"] for d in targets]
@@ -864,9 +947,9 @@ def _push_many_parallel(
     total = len(ips)
 
     job.update(
-        f"正在同时向 {total} 台设备灌入地图 {map_id}（最多 10 台并发）…",
+        f"正在同时向 {total} 台设备灌入地图 {ver_id}（UUID {str(ver_uuid)[:8]}…）",
         pct_start,
-        f"并发灌图 {map_id} -> {total} 台 ({', '.join(by_ip.values())})",
+        f"校验通过 -> 并发灌图 {ver_id} (UUID {str(ver_uuid)[:8]}…) -> {total} 台 ({', '.join(by_ip.values())})",
     )
 
     def _on_done(res: dict):
@@ -878,7 +961,10 @@ def _push_many_parallel(
         err = res.get("error", "")
         if res.get("received") and not err:
             ok_cnt += 1
-            st = "已重新定位" if res.get("localized") else "已接收，轻晃即可定位"
+            if res.get("skipped_same_uuid"):
+                st = "设备已是同版地图（免重复传输）"
+            else:
+                st = "三库已校验并重新定位" if res.get("localized") else "三库已接收，轻晃即可定位"
             job.update(f"并发灌图中（{done_cnt}/{total}）：{sn} {st}", pct, f"完成灌图 -> {sn} ({st})")
         elif res.get("received") and err:
             job.update(f"并发灌图中（{done_cnt}/{total}）：{sn} 恢复异常", pct, f"警告 -> {sn} 已收图但恢复失败: {err}")
@@ -900,9 +986,27 @@ def _push_many_parallel(
     return ok_cnt
 
 
-def start_pc_evolve(fusion: bool, source_ip: str = "") -> dict:
+def start_pc_evolve(
+    fusion: bool = True,
+    source_ip: str = "",
+    mode: str = "evolve",
+    safe_push: bool = True,
+) -> dict:
+    """Pull, optionally fuse, and safely push maps back to trackers.
+
+    mode:
+      - 'evolve':     Pull -> Fuse (if fusion) -> Verified Push-back
+      - 'merge_only': Pull -> Fuse -> Save to 01-融合地图 (NO push-back)
+      - 'sync':       Pull single source -> Direct push to other trackers (no fusion)
+    safe_push:
+      - True  (default): Never overwrite trackers whose pull failed or were skipped as different-origin!
+      - False: Allow pushing the resulting map to all online trackers.
+    """
+    if mode == "sync":
+        fusion = False
     connected = devices()
-    if not connected.get("mapSyncReady"):
+    need_push = mode != "merge_only"
+    if need_push and not connected.get("mapSyncReady"):
         return {"ok": False, "error": "桥接服务未就绪或未开启调试模式。"}
     online = [d for d in connected["devices"] if d.get("track") in ("tracking", "lost")]
     tracking = [d for d in online if d.get("positionValid")]
@@ -911,44 +1015,122 @@ def start_pc_evolve(fusion: bool, source_ip: str = "") -> dict:
 
     def work(job: PcMapJob):
         ts = time.strftime("%Y%m%d-%H%M%S")
-        batch = MAP_BACKUP_ROOT / f"wifi-evolve-{ts}"
-        pull_targets = tracking if fusion else ([d for d in tracking if d["ip"] == source_ip] or [tracking[0]])
+        pulled_batch = PULLED_MAP_DIR / ts
+        if fusion:
+            pull_targets = tracking
+        else:
+            pull_targets = [d for d in tracking if d["ip"] == source_ip] or [tracking[0]]
 
-        pulled_dirs = _pull_many_parallel(pull_targets, batch / "pulled", job, 0, 38, max_concurrency=10)
+        pulled_items = _pull_many_parallel(pull_targets, pulled_batch, job, 0, 42, max_concurrency=10)
         if job.cancelled.is_set():
             return
-        if not pulled_dirs:
+        if not pulled_items:
             raise RuntimeError("未能从任何追踪器拉取到地图。")
 
+        pulled_dirs = [it["dir"] for it in pulled_items]
+        dir_to_dev = {str(it["dir"].resolve()): it["device"] for it in pulled_items}
+
         if fusion:
-            job.update(f"正在融合 {len(pulled_dirs)} 台设备的地图…", 40, f"开始融合 {len(pulled_dirs)} 份地图")
-            fused_dir = batch / "fused"
+            if len(pulled_dirs) < 2 and safe_push and mode == "evolve":
+                sn0 = pulled_items[0]["device"].get("serial") or pulled_items[0]["device"]["ip"]
+                job.update(
+                    f"安全拦截：仅 {len(pulled_dirs)}/{len(pull_targets)} 台拉取成功（{sn0}），已归档到「02-单台拉取」，未执行回灌以防误覆盖其他设备。",
+                    100,
+                    f"安全拦截：仅 1 台拉取成功，未生成伪融合图，未覆盖其他设备",
+                )
+                return
+
+            job.update(f"正在交叉验证并融合 {len(pulled_dirs)} 台设备的地图…", 45, f"开始融合 {len(pulled_dirs)} 份地图")
+            FUSED_MAP_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_fused = FUSED_MAP_DIR / f".staging-{ts}"
             mres = pc_map_merger.merge_same_origin_maps(
                 pulled_dirs,
-                fused_dir,
-                progress=lambda m: job.update(m, 45, m),
+                tmp_fused,
+                progress=lambda m: job.update(m, 48, m),
             )
-            push_dir = fused_dir
             map_id = mres["map_id"]
+            src_cnt = int(mres.get("sources_merged", 1))
+            skipped_dirs = {str(Path(s["dir"]).resolve()) for s in mres.get("sources_skipped", [])}
+            merged_devs = [dev for dstr, dev in dir_to_dev.items() if dstr not in skipped_dirs]
+            skipped_devs = [dev for dstr, dev in dir_to_dev.items() if dstr in skipped_dirs]
+
+            for s in mres.get("sources_skipped", []):
+                job.update("检测到不同源地图已自动跳过", 49, f"跳过不同源：{Path(s['dir']).name} ({s.get('reason', '')})")
+
+            if src_cnt < 2:
+                # Don't pollute 01-融合地图 with a 1-tracker non-fused copy!
+                shutil.rmtree(tmp_fused, ignore_errors=True)
+                if safe_push:
+                    job.update(
+                        f"安全拦截：有效同源地图仅 {src_cnt} 份，单台备份已保存在「02-单台拉取」，未执行回灌。",
+                        100,
+                        "安全拦截：不足 2 份同源地图，取消回灌以防误覆盖",
+                    )
+                    return
+                push_dir = pulled_dirs[0]
+            else:
+                final_name = f"map{map_id}_{ts}_{src_cnt}台_{mres['total_good_keyframes']}帧{mres['total_good_mappoints']}点"
+                final_fused = FUSED_MAP_DIR / final_name
+                if final_fused.exists():
+                    shutil.rmtree(final_fused)
+                tmp_fused.rename(final_fused)
+                # Enrich manifest with clean category & source serials
+                mf = final_fused / "manifest.json"
+                if mf.is_file():
+                    try:
+                        mdata = json.loads(mf.read_text(encoding="utf-8"))
+                        mdata["category"] = "fused"
+                        mdata["source_serials"] = [d.get("serial") or d["ip"] for d in merged_devs]
+                        mf.write_text(json.dumps(mdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    except Exception:
+                        pass
+                push_dir = final_fused
+
             conf_score = mres.get("confidence_score")
-            conf_txt = f" · 可信度 {conf_score}/100" if conf_score is not None else ""
+            conf_txt = f" · 评分 {conf_score}/100" if conf_score is not None else ""
             fused_shared = mres.get("fused_shared_mappoints", 0)
+            revived = mres.get("revived_mappoints", 0)
+            rev_txt = f"/复活{revived}点" if revived else ""
             job.update(
-                f"融合完成：地图 {map_id}（{mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点，融合 {mres['sources_merged']} 台{conf_txt}）",
-                50,
-                f"融合完成：+{mres['added_keyframes']}帧/+{mres['added_mappoints']}点/交叉融合{fused_shared}点 -> 共 {mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点{conf_txt}",
+                f"融合完成：地图 {map_id}（{mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点，{src_cnt} 台{conf_txt}）",
+                52,
+                f"归档至 01-融合地图/{push_dir.name}：+{mres['added_keyframes']}帧/+{mres['added_mappoints']}点/融合{fused_shared}点{rev_txt}{conf_txt}",
             )
+
+            if mode == "merge_only":
+                job.update(
+                    f"融合并归档完成（未回灌）：01-融合地图/{push_dir.name}",
+                    100,
+                    "仅融合模式完成，可在下方地图库核对后手动灌入",
+                )
+                return
+
+            if safe_push:
+                # STRICT ANTI-MIXUP: only push back to trackers that succeeded pulling AND were same-origin!
+                push_targets = merged_devs
+                failed_ips = {d["ip"] for d in pull_targets} - {it["device"]["ip"] for it in pulled_items}
+                if failed_ips or skipped_devs:
+                    job.update(
+                        "安全回灌：跳过未拉取或不同源设备",
+                        53,
+                        f"安全回灌生效：仅回灌 {len(push_targets)} 台同源已拉取设备（跳过拉取失败 {len(failed_ips)} 台、不同源 {len(skipped_devs)} 台）",
+                    )
+            else:
+                push_targets = online
         else:
             push_dir = pulled_dirs[0]
             map_id = pc_map_merger.read_map_meta(push_dir)["map_id"]
+            if mode == "merge_only":
+                job.update(f"单台拉取完成：已归档至 02-单台拉取/{ts}", 100, "拉取完成")
+                return
+            src_ip = pull_targets[0]["ip"]
+            push_targets = [d for d in (tracking if safe_push else online) if d["ip"] != src_ip]
 
-        # Only push to ready (tracking) devices — matches the UI promise that unready devices will not participate
-        push_targets = tracking if fusion else [d for d in tracking if d["ip"] != pull_targets[0]["ip"]]
         if not push_targets:
             mode_name = "融合更新" if fusion else "直接同步"
-            job.update(f"{mode_name}完成：已保存地图 {map_id}（无其他待灌入设备）。", 100, "无需灌图")
+            job.update(f"{mode_name}完成：已归档地图 {map_id}（无其他待灌入设备）。", 100, "无需灌图")
             return
-        ok_cnt = _push_many_parallel(push_targets, push_dir, map_id, job, 52, 98, max_concurrency=10)
+        ok_cnt = _push_many_parallel(push_targets, push_dir, map_id, job, 55, 98, max_concurrency=10)
         if ok_cnt == 0:
             raise RuntimeError(f"灌图失败：0 / {len(push_targets)} 台设备成功。")
 
@@ -958,21 +1140,49 @@ def start_pc_evolve(fusion: bool, source_ip: str = "") -> dict:
     return _start_pc_map_job("evolve", work)
 
 
-def start_pc_pull() -> dict:
+def start_pc_pull(target: str = "all") -> dict:
     connected = devices()
     tracking = [d for d in connected["devices"] if d.get("positionValid")]
+    if target and target != "all":
+        tracking = [d for d in tracking if d["ip"] == target]
     if not tracking:
-        return {"ok": False, "error": "没有正常定位中的追踪器可供拉取。"}
+        return {"ok": False, "error": "没有符合条件的正常定位追踪器可供拉取。"}
 
     def work(job: PcMapJob):
         ts = time.strftime("%Y%m%d-%H%M%S")
-        batch = MAP_BACKUP_ROOT / f"wifi-pull-{ts}"
+        batch = PULLED_MAP_DIR / ts
         pulled = _pull_many_parallel(tracking, batch, job, 0, 98, max_concurrency=10)
         if not pulled:
             raise RuntimeError(f"Wi-Fi 备份失败：0 / {len(tracking)} 台拉取成功。")
-        job.update(f"Wi-Fi 并发备份完成：成功 {len(pulled)} / {len(tracking)} 台。", 100, f"备份结束 ({len(pulled)}/{len(tracking)})")
+        job.update(
+            f"拉取备份完成：成功 {len(pulled)} / {len(tracking)} 台（已归档至 02-单台拉取）",
+            100,
+            f"备份结束 ({len(pulled)}/{len(tracking)}) -> 02-单台拉取/{ts}",
+        )
 
     return _start_pc_map_job("pull", work)
+
+
+def open_map_folder(path_str: str = "", category: str = "all") -> dict:
+    """Safely open a map directory or category root in Windows Explorer."""
+    MAP_BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
+    target = MAP_BACKUP_ROOT
+    if path_str:
+        cand = Path(path_str).resolve()
+        root_res = MAP_BACKUP_ROOT.resolve()
+        if cand == root_res or root_res in cand.parents:
+            target = cand if cand.is_dir() else cand.parent
+    elif category == "fused":
+        FUSED_MAP_DIR.mkdir(parents=True, exist_ok=True)
+        target = FUSED_MAP_DIR
+    elif category == "pulled":
+        PULLED_MAP_DIR.mkdir(parents=True, exist_ok=True)
+        target = PULLED_MAP_DIR
+    try:
+        os.startfile(str(target))  # type: ignore[attr-defined]
+        return {"ok": True, "path": str(target)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
 
 
 def start_pc_push(map_dir_str: str, target: str) -> dict:
@@ -1169,11 +1379,22 @@ class Handler(BaseHTTPRequestHandler):
                     _room.cancel()
             self._json(200, {"ok": True})
         elif self.path == "/api/pc-maps/evolve":
-            self._json(200, start_pc_evolve(bool(body.get("fusion", True)), str(body.get("source", "")).strip()))
+            mode = str(body.get("mode", "")).strip() or ("evolve" if bool(body.get("fusion", True)) else "sync")
+            self._json(
+                200,
+                start_pc_evolve(
+                    fusion=bool(body.get("fusion", True)),
+                    source_ip=str(body.get("source", "")).strip(),
+                    mode=mode,
+                    safe_push=bool(body.get("safePush", True)),
+                ),
+            )
         elif self.path == "/api/pc-maps/pull":
-            self._json(200, start_pc_pull())
+            self._json(200, start_pc_pull(str(body.get("target", "all")).strip()))
         elif self.path == "/api/pc-maps/push":
             self._json(200, start_pc_push(str(body.get("mapDir", "")).strip(), str(body.get("target", "all")).strip()))
+        elif self.path == "/api/pc-maps/open-folder":
+            self._json(200, open_map_folder(str(body.get("path", "")).strip(), str(body.get("category", "all")).strip()))
         elif self.path == "/api/pc-maps/cancel":
             with _lock:
                 if pc_map_active():
