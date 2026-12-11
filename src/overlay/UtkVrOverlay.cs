@@ -185,18 +185,18 @@ namespace UtkVrOverlay
         const string OverlayKey = "utk.wifi.maphub.dashboard";
         const int W = 1280, H = 800;
 
-        static readonly Color Bg = Color.FromArgb(13, 19, 28);
-        static readonly Color Panel = Color.FromArgb(22, 31, 45);
-        static readonly Color Surface = Color.FromArgb(32, 44, 62);
-        static readonly Color Inset = Color.FromArgb(16, 23, 35);
-        static readonly Color Line = Color.FromArgb(55, 72, 96);
-        static readonly Color Text = Color.FromArgb(238, 244, 252);
-        static readonly Color Dim = Color.FromArgb(162, 178, 200);
-        static readonly Color Ok = Color.FromArgb(95, 224, 160);
-        static readonly Color Warn = Color.FromArgb(250, 194, 106);
-        static readonly Color Bad = Color.FromArgb(252, 134, 140);
-        static readonly Color Accent = Color.FromArgb(98, 184, 255);
-        static readonly Color AccentInk = Color.FromArgb(12, 32, 54);
+        static readonly Color Bg = Color.FromArgb(32, 32, 32);           // #202020 WinUI 3 Dark Base
+        static readonly Color Panel = Color.FromArgb(39, 39, 39);        // #272727 Layer Fill
+        static readonly Color Surface = Color.FromArgb(53, 53, 53);      // #353535 Control Fill
+        static readonly Color Inset = Color.FromArgb(43, 43, 43);        // #2B2B2B SettingsCard Fill
+        static readonly Color Line = Color.FromArgb(62, 62, 62);         // #3E3E3E Hairline Stroke
+        static readonly Color Text = Color.FromArgb(243, 243, 243);      // #F3F3F3 Primary Text
+        static readonly Color Dim = Color.FromArgb(166, 166, 166);       // #A6A6A6 Secondary Text
+        static readonly Color Ok = Color.FromArgb(108, 203, 95);         // #6CCB5F WinUI Success
+        static readonly Color Warn = Color.FromArgb(245, 194, 66);       // #F5C242 WinUI Caution
+        static readonly Color Bad = Color.FromArgb(255, 153, 164);       // #FF99A4 WinUI Critical
+        static readonly Color Accent = Color.FromArgb(96, 205, 255);     // #60CDFF Win11 Accent Blue
+        static readonly Color AccentInk = Color.FromArgb(0, 0, 0);       // Black on Win11 dark accent
 
         static readonly Font FTitle = new Font("Microsoft YaHei UI", 24f, FontStyle.Bold);
         static readonly Font FSec = new Font("Microsoft YaHei UI", 17f, FontStyle.Bold);
