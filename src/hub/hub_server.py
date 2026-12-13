@@ -19,6 +19,7 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -43,7 +44,7 @@ BRIDGE = mapbuild_live.BRIDGE
 APP = BRIDGE / "app" / "UTK-WiFiOnly-App.ps1"
 BRIDGE_API = "http://127.0.0.1:19006"
 PORT = 19010
-API_VERSION = 3
+API_VERSION = 4
 MAP_BACKUP_ROOT = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "Map Backups"
 FUSED_MAP_DIR = MAP_BACKUP_ROOT / "01-融合地图"
 PULLED_MAP_DIR = MAP_BACKUP_ROOT / "02-单台拉取"
@@ -451,7 +452,10 @@ def describe_message(text: str) -> str:
 def devices() -> dict:
     code, status = bridge("GET", "/status")
     if code != 200:
-        return {"service": False, "debug": False, "devices": [], "error": status.get("error", "")}
+        return {
+            "service": False, "debug": False, "devices": [], "error": status.get("error", ""),
+            "apiVersion": API_VERSION, "poseOutput": {"mode": pose_output.mode, "active": False, "pending": False, "problem": ""},
+        }
     code, data = bridge("GET", "/devices")
     rows = []
     for d in data.get("devices", []) if code == 200 else []:
@@ -483,23 +487,197 @@ def devices() -> dict:
     return {
         "service": True, "debug": bool(status.get("debug_log")), "devices": rows,
         "mapSyncReady": bool(status.get("map_sync_host_override") and status.get("debug_log")),
-        "apiVersion": API_VERSION,
+        "apiVersion": API_VERSION, "poseOutput": pose_output.state(status),
     }
 
 
-def run_app(action: str, *extra: str) -> None:
-    """Run the WiFi solution CLI in the background (StartService / StopService)."""
+class PoseOutput:
+    """How the poses get from the bridge into SteamVR.
+
+    relay   bridge -> UtkPoseRelay.exe (adds the space calibration) -> SteamVR driver. No SpaceCalibrator needed.
+    driver  bridge -> SteamVR driver, as the bridge does by itself; SpaceCalibrator's driver adds the calibration.
+
+    The relay is used through a config file of our own (server.utkhub.json), so a bridge that is started with its own
+    scripts keeps sending directly. If anything the relay needs is missing, the service starts in the direct way.
+    """
+
+    LISTEN = 5567
+
+    def __init__(self, data_dir: Path | None = None, bridge_dir: Path | None = None, openvr_paths: Path | None = None):
+        local = Path(os.environ.get("LOCALAPPDATA", str(ROOT)))
+        self.bridge_dir = bridge_dir or BRIDGE
+        self.file = (data_dir or local / "UTK Hub") / "pose_relay.json"
+        self.openvr_paths = openvr_paths or local / "openvr" / "openvrpaths.vrpath"
+        self.problem = ""
+
+    @staticmethod
+    def _read(path: Path) -> dict:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write(self, **changes) -> None:
+        data = {"mode": "relay", "enabled": False, "listen": self.LISTEN, "forward": 5557, **self._read(self.file), **changes}
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, self.file)
+
+    @property
+    def mode(self) -> str:
+        return "driver" if self._read(self.file).get("mode") == "driver" else "relay"
+
+    def set_mode(self, mode: str) -> None:
+        self._write(mode=mode)
+
+    @staticmethod
+    def exe() -> Path | None:
+        for p in (HERE / "overlay" / "UtkPoseRelay.exe", HERE.parent / "overlay" / "UtkPoseRelay.exe"):
+            if p.is_file():
+                return p
+        return None
+
+    def driver_settings(self) -> tuple[int, bool] | None:
+        """UDP port this bridge's SteamVR driver listens on, and whether it looks ahead by itself; None when it is not registered yet.
+
+        With its own route ("auto") the bridge registers the driver, so without it we must not use ours."""
+        ours = os.path.normcase(os.path.abspath(self.bridge_dir / "steamvr_driver" / "build" / "utk_wifi_tracker"))
+        for folder in self._read(self.openvr_paths).get("external_drivers") or []:
+            package = Path(str(folder))
+            if os.path.normcase(os.path.abspath(package)) != ours:
+                continue
+            settings = self._read(package / "resources" / "settings" / "default.vrsettings")
+            try:
+                own = settings["driver_utk_wifi_tracker"]
+                port = int(own["udp_port"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 < port < 65536:
+                return port, bool(own.get("prediction_enabled", False))
+        return None
+
+    def alive(self) -> bool:
+        return self._ask(1)
+
+    def _ask(self, op: int) -> bool:
+        """op 1: does the relay answer?  3: tell it to end."""
+        listen = int(self._read(self.file).get("listen") or self.LISTEN)
+        request = struct.pack("<4sBBHB7d", b"UTKC", 1, op, 1, 0, 1.0, 0, 0, 0, 0, 0, 0)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(0.2)
+                s.connect(("127.0.0.1", listen))
+                s.send(request)
+                return s.recv(256)[:4] == b"UTKR"
+        except OSError:
+            return False
+
+    def start_relay(self) -> bool:
+        exe = self.exe()
+        if exe is None:
+            return False
+        try:
+            subprocess.Popen(
+                [str(exe)], cwd=str(exe.parent), creationflags=_NO_WINDOW,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return False
+        for _ in range(15):
+            if self.alive():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def stop_relay(self) -> None:
+        self._write(enabled=False)      # so that neither watch() nor the VR overlay starts it again
+        self._ask(3)
+
+    def prepare(self) -> list[str]:
+        """Called right before the service starts; returns extra arguments for StartService."""
+        try:
+            return self._prepare()
+        except (OSError, TypeError, ValueError) as exc:
+            self.problem = f"位置转发设置失败：{exc}"
+            return []
+
+    def _prepare(self) -> list[str]:
+        self.problem = ""
+        if self.mode == "driver":
+            self.stop_relay()
+            return []
+        config_dir = self.bridge_dir / "configs"
+        config = self._read(config_dir / "server.json")
+        route = str(config.get("pose_forward_serial_route", "auto")).strip().lower()
+        port, predicts = None, False
+        if self.exe() is None:
+            self.problem = "找不到 UtkPoseRelay.exe"
+        elif route not in ("", "auto"):
+            self.problem = "server.json 里自定义了 pose_forward_serial_route"
+        else:
+            port, predicts = self.driver_settings() or (None, False)
+            if port is None:
+                self.problem = "SteamVR 驱动刚注册，重启一次服务后可用"
+        if port is not None and port == self.LISTEN:
+            port, self.problem = None, f"SteamVR 驱动占用了端口 {self.LISTEN}"
+        if port is not None:
+            if self._read(self.file).get("forward") != port and self._ask(3):
+                time.sleep(0.5)     # a relay that still runs sends to the old port
+            # The driver needs the rate of turning as it was measured if it uses it itself
+            self._write(enabled=True, listen=self.LISTEN, forward=port, fixTurn=not predicts)
+            if not (self.alive() or self.start_relay()):
+                port, self.problem = None, "位置转发程序没有启动"
+        if port is None:
+            self._write(enabled=False)
+            return []
+        config.update(pose_forward_serial_route=f"127.0.0.1:{self.LISTEN}", pose_forward_format="binary")
+        ours = config_dir / "server.utkhub.json"
+        ours.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        return ["-Config", str(ours)]
+
+    def state(self, bridge_status: dict) -> dict:
+        route = str((bridge_status.get("pose_forward") or {}).get("serial_route") or "")
+        active = route.endswith(f":{self.LISTEN}")
+        mode = self.mode
+        return {"mode": mode, "active": active, "pending": (mode == "relay") != active, "problem": self.problem}
+
+    def watch(self) -> None:
+        """Starts the relay again should it ever stop while the bridge is sending to it."""
+        while True:
+            time.sleep(1.5)
+            try:
+                if not self._read(self.file).get("enabled") or self.alive() or _service_job["busy"]:
+                    continue
+                with socket.create_connection(("127.0.0.1", 19006), timeout=0.5):
+                    pass
+                self.start_relay()
+            except OSError:
+                pass
+
+
+pose_output = PoseOutput()
+
+
+def run_app(*actions: str) -> None:
+    """Run the WiFi solution CLI in the background: StartService, StopService, or both in turn."""
     _service_job["busy"] = True
 
     def job():
+        action = ""
         try:
             env = dict(os.environ)
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(APP), "-Action", action, *extra],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, timeout=90,
-            )
-            _service_job["last"] = f"{action}: exit {proc.returncode}"
+            for action in actions:
+                extra = ["-DebugLog", *pose_output.prepare()] if action == "StartService" else []
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(APP), "-Action", action, *extra],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, timeout=90,
+                )
+                _service_job["last"] = f"{action}: exit {proc.returncode}"
+                if action == "StopService" and action == actions[-1] and bridge("GET", "/status")[0] != 200:
+                    pose_output.stop_relay()
         except Exception as exc:  # noqa: BLE001
             _service_job["last"] = f"{action}: {exc}"
         finally:
@@ -1358,7 +1536,7 @@ class Handler(BaseHTTPRequestHandler):
             code, res = bridge("POST", f"/trackers/{body.get('target', '')}/identify", {"repeat": 3})
             self._json(200 if code == 200 else 400, res)
         elif self.path == "/api/service/start":
-            run_app("StartService", "-DebugLog")
+            run_app("StartService")
             self._json(200, {"ok": True})
         elif self.path == "/api/service/stop":
             with _lock:
@@ -1366,6 +1544,19 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, {"ok": False, "error": "请等待房间校准或地图拉取/灌入结束。"})
                     return
                 run_app("StopService")
+            self._json(200, {"ok": True})
+        elif self.path == "/api/pose-output":
+            mode = str(body.get("mode", ""))
+            if mode not in ("relay", "driver"):
+                self._json(400, {"ok": False, "error": "无效的校准方式。"})
+                return
+            with _lock:
+                if map_sync_active() or pc_map_active() or room_active() or _service_job["busy"]:
+                    self._json(200, {"ok": False, "error": "请等待当前的地图、房间或服务操作结束。"})
+                    return
+                pose_output.set_mode(mode)
+                if bridge("GET", "/status")[0] == 200:
+                    run_app("StopService", "StartService")
             self._json(200, {"ok": True})
         elif self.path == "/api/map-sync/start":
             if body.get("replace") is not True:
@@ -1428,6 +1619,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> int:
     global motion
     motion = MotionWatcher()
+    threading.Thread(target=pose_output.watch, daemon=True).start()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"UTK Hub on http://127.0.0.1:{PORT}  (Ctrl+C to quit)", flush=True)
     try:

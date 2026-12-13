@@ -1,10 +1,9 @@
-// Max-optimized Continuous Space Calibration Engine for VIVE Ultimate Trackers + OpenVR-SpaceCalibratorDriver.
-// Solves Hand-Eye SE(3) x SE(3) (P_ref * T_mount = T_world * P_target) using:
-//   1. Velocity gating & spatial-angular diversity reservoir (64 diverse keyframes)
-//   2. Closed-form Horn/axis-alignment rotation + exact 6x6 linear translation initialization
-//   3. 12-DOF Levenberg-Marquardt nonlinear refinement with Huber IRLS outlier rejection
-//   4. Adaptive dual-rate SLERP/LERP smoothing + instant tracking-loss freeze
-//   5. Binary-compatible Named Pipe IPC to OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)
+// Space calibration: aligns the map of the VIVE Ultimate Trackers with SteamVR's playspace.
+//   ContinuousCalEngine   a tracker stays on the headset and keeps the offset right all the time
+//   BatchHandCalibrator   one calibration against a controller or the headset
+//   TurnLag               how far the trackers are behind, measured independently of everything else
+//   CalSolver             the mathematics, in SpaceCalSolver.cs
+//   SpaceCalIpcClient     SpaceCalibrator's SteamVR driver, the fallback when the poses do not pass through UtkPoseRelay.exe
 
 using System;
 using System.Collections.Generic;
@@ -299,62 +298,156 @@ namespace UtkVrOverlay
         }
     }
 
-    public struct CalSample
+    // How far the tracker's data is behind that of the reference. Compares how much both turned within the same short
+    // spans of time. Neither the mount nor the offset between the two spaces matters for that, so an error in them cannot
+    // spoil it, and it works before they are known.
+    public class TurnLag
     {
-        public SE3 RefPose;     // HMD (or reference controller) in Playspace
-        public SE3 TargetPose;  // Raw (pre-SpaceCal) UTK pose in UTK SLAM space
-        public double TimeSec;
+        struct Rot { public double T; public Quat R; }
+        const double WindowSec = 4.0, StepSec = 0.004;
+        const int Span = 90;                        // steps: 0.36 s
+        const int MinLag = -20, MaxLag = 50;        // steps: -80 .. 200 ms, of which 40 ms at each end are only looked at
+        readonly List<Rot> reference = new List<Rot>(), target = new List<Rot>();
+        double lastEval;
+
+        int loose;
+
+        public bool Known { get; private set; }
+        public double Ms { get; private set; }
+        public bool Loose { get { return loose >= 5; } }    // for more than two seconds the two did not turn alike at all
+
+        public void Clear() { reference.Clear(); target.Clear(); Known = false; Ms = 0; lastEval = 0; loose = 0; }
+
+        // Tracking was lost: spans must not reach across
+        public void Gap() { reference.Clear(); target.Clear(); }
+
+        static void Push(List<Rot> l, double t, Quat r)
+        {
+            l.Add(new Rot { T = t, R = r });
+            int drop = 0;
+            while (drop < l.Count && t - l[drop].T > WindowSec + 0.6) drop++;
+            if (drop > 0) l.RemoveRange(0, drop);
+        }
+
+        // Degrees turned within the span that ends at each step, newest first; negative: no data
+        static double[] Turns(List<Rot> l, double now, int steps)
+        {
+            var q = new Quat[steps + Span];
+            var ok = new bool[q.Length];
+            int hi = l.Count - 1;
+            for (int i = 0; i < q.Length; i++)
+            {
+                double t = now - i * StepSec;
+                while (hi > 0 && l[hi - 1].T >= t) hi--;
+                if (hi < 1 || t > l[hi].T) continue;
+                double dt = l[hi].T - l[hi - 1].T;
+                if (dt > 0.15) continue;
+                q[i] = Quat.Slerp(l[hi - 1].R, l[hi].R, dt > 1e-9 ? (t - l[hi - 1].T) / dt : 0);
+                ok[i] = true;
+            }
+            var a = new double[steps];
+            for (int i = 0; i < steps; i++) a[i] = ok[i] && ok[i + Span] ? Quat.AngleDeg(q[i], q[i + Span]) : -1;
+            return a;
+        }
+
+        // True when there is a new measurement
+        public bool Feed(double now, Quat refRot, Quat tgtRot)
+        {
+            Push(reference, now, refRot);
+            Push(target, now, tgtRot);
+            if (now - lastEval < 0.5 || now - reference[0].T < 1.6) return false;
+            lastEval = now;
+
+            int steps = (int)(WindowSec / StepSec);
+            double[] a = Turns(reference, now, steps), b = Turns(target, now, steps);
+            var cost = new double[MaxLag - MinLag + 1];
+            var diff2 = new List<double>(steps / 5);
+            int best = -1, count = 0;
+            double power = 0, typical = 0;
+            for (int k = 0; k < cost.Length; k++)
+            {
+                double sum = 0, p = 0;
+                diff2.Clear();
+                for (int i = -MinLag; i < steps - MaxLag; i += 5)
+                {
+                    double x = a[i + MinLag + k], y = b[i];
+                    if (x < 0 || y < 0) continue;
+                    double d2 = (x - y) * (x - y);
+                    sum += Math.Log(1.0 + d2);          // square degrees, but a glitch of 15 degrees counts little
+                    p += x * x;
+                    diff2.Add(d2);
+                }
+                int n = diff2.Count;
+                cost[k] = n >= 50 ? sum / n : double.MaxValue;
+                if (best >= 0 && cost[k] >= cost[best] || n == 0) continue;
+                best = k;
+                count = n;
+                power = p / n;
+                diff2.Sort();
+                typical = diff2[n / 2] / 0.455;         // variance of the noise, whatever the glitches
+            }
+            if (best < 0 || cost[best] == double.MaxValue) return false;
+            if (power > 16) loose = typical > 0.18 * power ? loose + 1 : 0;     // turned 4 degrees and more per span
+            if (best < 10 || best > cost.Length - 11) return false;
+            // How much worse does it fit 40 ms beside? Turning at a constant speed, or hardly at all, tells nothing.
+            double c0 = cost[best], rise = Math.Min(cost[best - 10], cost[best + 10]) - c0;
+            if (rise < 0.02 || typical > 0.06 * power) return false;
+            double uncertainMs = 40.0 * Math.Sqrt(typical / (0.5 * count * rise));
+            if (uncertainMs > 6.0) return false;
+            double l1 = cost[best - 3], r1 = cost[best + 3], bend = l1 + r1 - 2 * c0;
+            double ms = (MinLag + best + (bend > 1e-12 ? Math.Max(-3, Math.Min(3, 1.5 * (l1 - r1) / bend)) : 0)) * StepSec * 1000.0;
+            Ms = Known ? Ms * 0.7 + ms * 0.3 : ms;
+            Known = true;
+            return true;
+        }
     }
 
+    // Keeps the offset right while a tracker sits on the headset.
+    //
+    // Two things are unknown and behave differently, so they are estimated separately:
+    //   the mount (where the tracker sits on the headset) stays the same for hours. It comes from CalSolver and the samples of
+    //   the last ten minutes, beginning with the remembered one;
+    //   the offset between the two spaces wanders by millimetres and jumps when the headset is recentered. With the mount known,
+    //   every single frame gives it, even if the player does not move at all: it is the average over the last seconds.
     public class ContinuousCalEngine
     {
-        public const int MaxSamples = 240;     // 4x sample reservoir for high-confidence continuous calibration
-        const int MinSamplesToLock = 30;       // Require >= 30 diverse samples before initial lock
-        const double MinPosStepM = 0.015;      // 1.5 cm spatial diversity threshold
-        const double MinRotStepDeg = 2.5;      // 2.5 deg angular diversity threshold
-        const double MaxAngVelDegS = 180.0;    // Velocity gate: reject fast-turn latency skew
-        const double MaxLinVelMS = 2.5;
-        const double MaxAngVelDiffDegS = 45.0; // Rigid-body consistency gate: |w_HMD - w_UTK| <= 45 deg/s
-        const double HuberPosM = 0.012;        // 1.2 cm Cauchy robust scale
-        const double HuberRotRad = 0.020;      // ~1.15 deg Cauchy robust scale
-        const double RotWeight = 0.35;         // Balance 1 rad ~ 0.35 m in joint residual
-        const double SolveIntervalSec = 0.25;  // Cap continuous re-solve rate at 4 Hz
+        const double Deg = Math.PI / 180;
+        const double FrameSec = 0.015, KeepSec = 20.0;
+        const double YawTau = 12.0, PosTau = 6.0;
+        const double KeyPos = 0.012, KeyRot = 2.0 * Deg, KeySec = 3.0;
+        const double SectionSec = 25.0;
+        const int MaxSections = 24;
+        const double JumpPos = 0.05, JumpRot = 3.0 * Deg, JumpSec = 0.7;
+        const double StepPos = 0.035, StepRot = 2.5;    // within 60 ms, one of the two alone
+        const double LockFeetMm = 10.0, LockMountDeg = 1.0;
 
         struct TimedPose { public double T; public SE3 Pose; }
-        readonly List<TimedPose> refHistory = new List<TimedPose>(256);
-        readonly List<CalSample> reservoir = new List<CalSample>(MaxSamples);
 
+        readonly List<TimedPose> history = new List<TimedPose>(4096);      // reference, every frame
+        readonly Queue<TimedPose> moments = new Queue<TimedPose>();        // tracker, the last 60 ms
+        readonly List<PosePair> frames = new List<PosePair>(2048);         // pairs since the last jump, at most KeepSec
+        readonly List<CalSection> sections = new List<CalSection>();       // samples for the mount; the last one is being filled
+        readonly TurnLag lag = new TurnLag();
+        CalPrior prior = new CalPrior();
+        double tiltX, tiltZ;
         bool hasLastRaw;
-        SE3 lastRefRaw;
-        SE3 lastTgtRaw;
-        double lastRawTime;
-        double invalidUntilTime;
-        double lastSolveTime;
-        double lastLatencySweepTime;
-        int driftStreak;
-        int replaceCursor;
-
-        // Jump recovery. The mount (reference -> tracker) is rigid, so once it is known every single frame
-        // gives the world transform. A steady disagreement means the playspace moved (headset recentered, or the
-        // UTK relocalized): correct at once. A disagreement that keeps changing means the mount itself is wrong.
-        const double JumpPosM = 0.06;
-        const double JumpRotDeg = 4.0;
-        const double JumpHoldSec = 1.0;
-        const double JumpHoldFastSec = 0.6;   // right after starting from a remembered mount
-        const double MountWrongSec = 5.0;
-        struct JumpFrame { public double T; public SE3 Pred; public SE3 Tgt; }
-        readonly List<JumpFrame> jumpBuf = new List<JumpFrame>(256);
-        double jumpBadSince = -1;
-        bool mountUnverified;
+        SE3 lastRef, lastTgt;
+        double lastRawTime, invalidUntil, lastFrame, lastKey, lastTrack, lastSolve, lastLook, sectionStart;
+        int freshKeys;
+        double badSince = -1;
+        double refStep = -100, tgtStep = -100;      // when the headset's or the tracker's own position made a leap
+        double far;                     // smoothed distance between the last second and the average
         bool relock;
-        int mountDriftStreak;
-        double lastSnapTime = -1000;
 
         public bool LastUpdateWasSnap { get; private set; }
-        public int JumpCount { get; private set; }
+        public int JumpCount { get; private set; }          // playspace moved
+        public int BumpCount { get; private set; }          // tracker moved on the headset
         public double LiveErrorMm { get; private set; }
-        public double SecondAxisDeg { get; private set; }
         public bool NeedsRelock { get { return relock; } }
+        public bool NotRigid { get { return lag.Loose; } }  // this tracker does not turn together with the headset
+        public bool MountUnverified { get; private set; }   // remembered mount, no offset from it yet
+        public bool MountRejected { get; private set; }     // the remembered mount cannot be right, gravity says so
+        public bool MountConfirmed { get; private set; }    // the samples have shown the mount, it is worth remembering
 
         public SE3 WorldTransform { get; private set; }
         public SE3 MountTransform { get; private set; }
@@ -362,1074 +455,647 @@ namespace UtkVrOverlay
         public double RmsPosMm { get; private set; }
         public double RmsRotDeg { get; private set; }
         public double EstimatedLatencyMs { get; private set; }
+        public bool LatencyKnown { get; private set; }      // measured, or remembered from last time
+        public double StartLatencyMs = double.NaN;          // what to begin with; set before Reset / StartFromMount
+        public Vec3? StartTilt;
+        public double TiltX { get { return tiltX; } }       // of the UTK map, rad
+        public double TiltZ { get { return tiltZ; } }
         public int InlierCount { get; private set; }
-        public int SampleCount { get { return reservoir.Count; } }
-        public double MaxAngleSpanDeg { get; private set; }
+        public int SampleCount { get { int n = 0; foreach (var s in sections) n += s.Pairs.Count; return n; } }
+        public double Progress { get; private set; }        // 0..1 until the first solution
+        public double NodDeg { get; private set; }          // how far the reference has been moved so far
+        public double TurnDeg { get; private set; }
         public string StatusText { get; private set; }
 
-        public ContinuousCalEngine()
-        {
-            WorldTransform = SE3.Identity;
-            MountTransform = SE3.Identity;
-            StatusText = "等待采集样本（请佩戴头显缓慢环顾并轻点头）";
-        }
-
-        public void LoadProfile(SE3 world, SE3 mount)
-        {
-            WorldTransform = world;
-            MountTransform = mount;
-            HasValidSolution = true;
-            StatusText = "已加载上次校准配置，持续微调中";
-        }
-
-        // Start from a mount remembered from an earlier session: the world transform then comes from the first
-        // steady second, without any head movement. A wrong (moved) mount is found and relearned by itself.
-        public void StartFromMount(SE3 mount)
-        {
-            Reset(false);
-            WorldTransform = SE3.Identity;
-            MountTransform = mount;
-            HasValidSolution = true;
-            mountUnverified = true;
-            StatusText = "正在用上次的佩戴位置对齐…";
-        }
-
-        public bool MountUnverified { get { return mountUnverified; } }
+        public ContinuousCalEngine() { Reset(false); }
 
         public void Reset(bool keepTransform)
         {
-            reservoir.Clear();
-            refHistory.Clear();
+            history.Clear();
+            frames.Clear();
+            sections.Clear();
+            moments.Clear();
+            lag.Clear();
+            prior = CalPrior.FromTilt(StartTilt, 0.2);
             hasLastRaw = false;
-            driftStreak = 0;
-            replaceCursor = 0;
-            MaxAngleSpanDeg = 0;
-            InlierCount = 0;
-            lastSolveTime = 0;
-            lastLatencySweepTime = 0;
-            jumpBuf.Clear();
-            jumpBadSince = -1;
+            lastFrame = lastKey = lastTrack = lastSolve = lastLook = 0;
+            freshKeys = 0;
+            badSince = -1;
+            refStep = tgtStep = -100;
+            far = 0;
             relock = false;
-            mountDriftStreak = 0;
-            mountUnverified = false;
-            lastSnapTime = -1000;
             LastUpdateWasSnap = false;
-            SecondAxisDeg = 0;
-            if (!keepTransform)
-            {
-                JumpCount = 0;
-                LiveErrorMm = 0;
-                WorldTransform = SE3.Identity;
-                MountTransform = SE3.Identity;
-                HasValidSolution = false;
-                RmsPosMm = 0;
-                RmsRotDeg = 0;
-                EstimatedLatencyMs = 0;
-            }
-            StatusText = keepTransform ? "样本已清空，保持当前校准并重新采样" : "已重置，请缓慢环顾并轻点头收集样本";
+            MountUnverified = MountConfirmed = MountRejected = false;
+            InlierCount = 0;
+            Progress = NodDeg = TurnDeg = 0;
+            if (keepTransform) return;
+            JumpCount = BumpCount = 0;
+            LiveErrorMm = RmsPosMm = RmsRotDeg = 0;
+            WorldTransform = MountTransform = SE3.Identity;
+            HasValidSolution = false;
+            tiltX = prior.TiltX; tiltZ = prior.TiltZ;
+            LatencyKnown = !double.IsNaN(StartLatencyMs);
+            EstimatedLatencyMs = LatencyKnown ? StartLatencyMs : 0;
+            StatusText = "请慢慢左右转头、上下点头";
+        }
+
+        // Start from a mount remembered from an earlier session. The tracker may have been taken off and strapped on again since:
+        // what gravity tells about the difference is corrected at once, the rest as soon as the head moves.
+        public void StartFromMount(SE3 mount)
+        {
+            Reset(false);
+            MountTransform = mount;
+            prior.Mount = mount;
+            HasValidSolution = true;
+            MountUnverified = true;
+            StatusText = "正在用上次的佩戴位置对齐…";
         }
 
         public void NotifyTrackingInvalid(double nowSec)
         {
             hasLastRaw = false;
-            jumpBuf.Clear();
-            jumpBadSince = -1;
-            invalidUntilTime = nowSec + 0.6;
-            if (HasValidSolution) StatusText = "追踪短暂丢失，已冻结当前校准防止跳变";
+            badSince = -1;
+            moments.Clear();
+            lag.Gap();
+            invalidUntil = nowSec + 0.6;
+            if (HasValidSolution) StatusText = "追踪短暂丢失，校准保持不变";
         }
 
-        SE3 InterpRefHistory(double t, SE3 fallback)
+        SE3 At(double t)
         {
-            int n = refHistory.Count;
-            if (n == 0) return fallback;
-            if (t <= refHistory[0].T) return refHistory[0].Pose;
-            if (t >= refHistory[n - 1].T) return refHistory[n - 1].Pose;
+            int n = history.Count;
+            if (t <= history[0].T) return history[0].Pose;
+            if (t >= history[n - 1].T) return history[n - 1].Pose;
             int lo = 0, hi = n - 1;
-            while (hi - lo > 1)
-            {
-                int mid = (lo + hi) >> 1;
-                if (refHistory[mid].T <= t) lo = mid; else hi = mid;
-            }
-            double dt = refHistory[hi].T - refHistory[lo].T;
-            double u = dt > 1e-9 ? (t - refHistory[lo].T) / dt : 0.0;
-            return SE3.Blend(refHistory[lo].Pose, refHistory[hi].Pose, u);
+            while (hi - lo > 1) { int m = (lo + hi) >> 1; if (history[m].T <= t) lo = m; else hi = m; }
+            double dt = history[hi].T - history[lo].T;
+            return SE3.Blend(history[lo].Pose, history[hi].Pose, dt > 1e-9 ? (t - history[lo].T) / dt : 0);
         }
 
-        // Feed one synchronized pair of (refPose, rawTargetPose). Returns true if a new solve updated WorldTransform.
-        public bool Feed(SE3 refPose, SE3 rawTargetPose, double nowSec, bool forceSolve)
+        PosePair Pair(double t, SE3 tgt)
+        {
+            double at = t - EstimatedLatencyMs * 0.001, end = history[history.Count - 1].T;
+            double b = Math.Min(end, at + 0.025), a = Math.Max(history[0].T, b - 0.05), d = Math.Max(0.01, b - a);
+            SE3 x = At(a), y = At(b);
+            return PosePair.Make(t, At(at), tgt, (y.T - x.T).Norm() / d, Quat.AngleDeg(x.R, y.R) * Deg / d);
+        }
+
+        void SetLatency(double ms)
+        {
+            LatencyKnown = true;
+            if (Math.Abs(ms - EstimatedLatencyMs) < 1.0) return;
+            EstimatedLatencyMs = ms;
+            // Pair the samples again with where the reference really was
+            double first = history[0].T + ms * 0.001;
+            for (int i = 0; i < frames.Count; i++) if (frames[i].T >= first) frames[i] = Pair(frames[i].T, frames[i].Tgt);
+            foreach (var s in sections)
+                for (int i = 0; i < s.Pairs.Count; i++) if (s.Pairs[i].T >= first) s.Pairs[i] = Pair(s.Pairs[i].T, s.Pairs[i].Tgt);
+        }
+
+        // Feed one pair of poses. Returns true when WorldTransform has changed.
+        public bool Feed(SE3 refPose, SE3 rawTargetPose, double now, bool force)
         {
             LastUpdateWasSnap = false;
-            // Record full-rate HMD pose history (keep last 8 seconds) for Wi-Fi latency SLERP alignment
-            refHistory.Add(new TimedPose { T = nowSec, Pose = refPose });
-            while (refHistory.Count > 600 && nowSec - refHistory[0].T > 8.0)
-                refHistory.RemoveAt(0);
+            history.Add(new TimedPose { T = now, Pose = refPose });
+            if (history.Count > 512 && now - history[256].T > KeepSec + 1) history.RemoveRange(0, 256);
+            if (now < invalidUntil) return false;
+            if (lag.Feed(now, refPose.R, rawTargetPose.R)) SetLatency(lag.Ms);
 
-            if (nowSec < invalidUntilTime) return false;
+            // Whose position leaps? The headset's does when it is recentered; the tracker's when it finds itself again in its map.
+            moments.Enqueue(new TimedPose { T = now, Pose = rawTargetPose });
+            while (now - moments.Peek().T > 0.06) moments.Dequeue();
+            var m0 = moments.Peek();
+            double then = now - EstimatedLatencyMs * 0.001;
+            SE3 r1 = At(then), r0 = At(then - (now - m0.T));
+            double goRef = (r1.T - r0.T).Norm(), goTgt = (rawTargetPose.T - m0.Pose.T).Norm();
+            double turnRef = Quat.AngleDeg(r1.R, r0.R), turnTgt = Quat.AngleDeg(rawTargetPose.R, m0.Pose.R);
+            if (goRef - goTgt > StepPos || turnRef - turnTgt > StepRot) refStep = now;
+            else if (goTgt - goRef > StepPos || turnTgt - turnRef > StepRot) tgtStep = now;
 
-            // 1. Dual-side velocity & rigid-body angular-rate consistency gate
+            // Whipping movements are left out
             if (hasLastRaw)
             {
-                double dt = nowSec - lastRawTime;
+                double dt = now - lastRawTime;
                 if (dt > 0.002 && dt < 0.5)
                 {
-                    double refAngVel = Quat.AngleDeg(lastRefRaw.R, refPose.R) / dt;
-                    double refLinVel = (refPose.T - lastRefRaw.T).Norm() / dt;
-                    double tgtAngVel = Quat.AngleDeg(lastTgtRaw.R, rawTargetPose.R) / dt;
-                    double tgtLinVel = (rawTargetPose.T - lastTgtRaw.T).Norm() / dt;
-                    double angDiff = Math.Abs(refAngVel - tgtAngVel);
-
-                    if (refAngVel > MaxAngVelDegS || refLinVel > MaxLinVelMS ||
-                        tgtAngVel > MaxAngVelDegS || tgtLinVel > MaxLinVelMS ||
-                        angDiff > MaxAngVelDiffDegS)
-                    {
-                        lastRefRaw = refPose;
-                        lastTgtRaw = rawTargetPose;
-                        lastRawTime = nowSec;
-                        return false;
-                    }
+                    double wr = Quat.AngleDeg(lastRef.R, refPose.R) / dt, wt = Quat.AngleDeg(lastTgt.R, rawTargetPose.R) / dt;
+                    bool wild = wr > 300 || wt > 400 || (refPose.T - lastRef.T).Norm() / dt > 2.5 || (rawTargetPose.T - lastTgt.T).Norm() / dt > 4;
+                    lastRef = refPose; lastTgt = rawTargetPose; lastRawTime = now;
+                    if (wild) return false;
                 }
             }
-            lastRefRaw = refPose;
-            lastTgtRaw = rawTargetPose;
-            lastRawTime = nowSec;
-            hasLastRaw = true;
+            lastRef = refPose; lastTgt = rawTargetPose; lastRawTime = now; hasLastRaw = true;
 
-            // Apply current Wi-Fi latency estimate via SLERP interpolation of HMD stream
-            SE3 alignedRef = Math.Abs(EstimatedLatencyMs) > 0.5
-                ? InterpRefHistory(nowSec - EstimatedLatencyMs * 0.001, refPose)
-                : refPose;
+            if (now - lastFrame < FrameSec && !force) return false;
+            lastFrame = now;
+            PosePair p = Pair(now, rawTargetPose);
+            if (p.SigP > 0.014 || p.SigR > 0.035) return false;       // a leap, or faster than 3.5 m/s or 500 degrees/s
+            frames.Add(p);
+            int old = 0;
+            while (old < frames.Count && now - frames[old].T > KeepSec) old++;
+            if (old > 64) frames.RemoveRange(0, old);
+            KeepKey(p, now);
 
-            if (HasValidSolution && !relock)
+            if (relock || !HasValidSolution) return Learn(now, force);
+            if (now - lastTrack < 0.1 && !force) return false;
+            lastTrack = now;
+            if (MountUnverified) return Begin(now);
+            if (lag.Loose)
             {
-                bool disagree;
-                if (TrackJump(alignedRef, rawTargetPose, nowSec, out disagree)) return true;
-                if (disagree) return false;   // keep frames from before and after a jump apart
-            }
-
-            // 2. Spatial-angular diversity filter
-            bool accept = reservoir.Count == 0;
-            if (!accept)
-            {
-                var prev = reservoir[reservoir.Count - 1];
-                double dPos = (alignedRef.T - prev.RefPose.T).Norm();
-                double dRot = Quat.AngleDeg(alignedRef.R, prev.RefPose.R);
-                if (dPos >= MinPosStepM || dRot >= MinRotStepDeg) accept = true;
-            }
-            if (!accept && !forceSolve) return false;
-
-            if (accept)
-            {
-                var sample = new CalSample { RefPose = alignedRef, TargetPose = rawTargetPose, TimeSec = nowSec };
-                if (reservoir.Count < MaxSamples)
-                {
-                    reservoir.Add(sample);
-                }
-                else
-                {
-                    // Replace the oldest sample within the closest pose neighborhood to preserve full-sphere diversity
-                    int bestIdx = replaceCursor % MaxSamples;
-                    double bestScore = double.MaxValue;
-                    for (int i = 0; i < reservoir.Count; i++)
-                    {
-                        double poseDist = (reservoir[i].RefPose.T - alignedRef.T).Norm() * 18.0 +
-                                          Quat.AngleDeg(reservoir[i].RefPose.R, alignedRef.R);
-                        double ageBonus = Math.Min(10.0, Math.Max(0.0, (nowSec - reservoir[i].TimeSec) * 0.15));
-                        double sc = poseDist - ageBonus;
-                        if (sc < bestScore) { bestScore = sc; bestIdx = i; }
-                    }
-                    reservoir[bestIdx] = sample;
-                    replaceCursor = (bestIdx + 1) % MaxSamples;
-                }
-            }
-
-            if (reservoir.Count < MinSamplesToLock)
-            {
-                StatusText = "采集中 (" + reservoir.Count + "/" + MinSamplesToLock + ")… 请缓慢环顾并轻点头";
+                Lose("这台 UTK 没有跟着头显动");
                 return false;
             }
-
-            if (!forceSolve && HasValidSolution && (nowSec - lastSolveTime) < SolveIntervalSec)
-                return false;
-
-            lastSolveTime = nowSec;
-            return SolveAndUpdate(nowSec, forceSolve || relock);
+            if (LookForJump(now)) return true;
+            RefineMount(now, force);
+            return Track(now);
         }
 
-        // True when the world transform was corrected in one step.
-        bool TrackJump(SE3 refPose, SE3 tgt, double now, out bool disagree)
+        // ---- samples for the mount: when the head has moved, and now and then when it has not
+
+        void KeepKey(PosePair p, double now)
         {
-            SE3 pred = refPose * MountTransform;
-            SE3 cur = WorldTransform * tgt;
-            double ep = (pred.T - cur.T).Norm();
-            double er = Quat.AngleDeg(pred.R, cur.R);
-            LiveErrorMm = LiveErrorMm <= 0 ? ep * 1000.0 : LiveErrorMm * 0.95 + ep * 1000.0 * 0.05;
-            disagree = ep > JumpPosM || er > JumpRotDeg || mountUnverified;
-            if (!disagree)
+            if (sections.Count == 0 || now - sectionStart > SectionSec) NewSection(now);
+            var l = sections[sections.Count - 1].Pairs;
+            if (l.Count >= 4)
             {
-                jumpBuf.Clear();
-                jumpBadSince = -1;
+                var q = l[l.Count - 1];
+                if (now - lastKey < KeySec && (q.Ref.T - p.Ref.T).Norm() < KeyPos && Quat.AngleDeg(q.Ref.R, p.Ref.R) * Deg < KeyRot) return;
+            }
+            else if (l.Count > 0 && now - lastKey < 0.1) return;
+            l.Add(p);
+            lastKey = now;
+            freshKeys++;
+        }
+
+        void NewSection(double now)
+        {
+            if (sections.Count > 0 && sections[sections.Count - 1].Pairs.Count < 4) sections.RemoveAt(sections.Count - 1);
+            sections.Add(new CalSection());
+            sectionStart = now;
+            if (sections.Count > MaxSections) sections.RemoveAt(0);
+        }
+
+        // ---- nothing known: learn the mount from movement
+
+        bool Learn(double now, bool force)
+        {
+            if (now - lastSolve < 0.25 && !force) return false;
+            lastSolve = now;
+            double up0 = 9, up1 = -9, ax = 0, az = 0;
+            var head = new List<double>();
+            foreach (var s in sections)
+                foreach (var p in s.Pairs)
+                {
+                    Vec3 f = p.Ref.R.Rotate(new Vec3(0, 0, -1));
+                    double e = Math.Asin(Math.Max(-1, Math.Min(1, f.Y)));
+                    up0 = Math.Min(up0, e); up1 = Math.Max(up1, e);
+                    ax += f.X; az += f.Z;
+                    head.Add(Math.Atan2(f.X, -f.Z));
+                }
+            if (head.Count < 8) return false;
+            double mid = Math.Atan2(ax, -az), h0 = 9, h1 = -9;
+            foreach (double h in head) { double d = Math.IEEERemainder(h - mid, 2 * Math.PI); h0 = Math.Min(h0, d); h1 = Math.Max(h1, d); }
+            NodDeg = (up1 - up0) / Deg; TurnDeg = (h1 - h0) / Deg;
+
+            CalSolution sol = head.Count >= 20 ? CalSolver.Solve(sections, prior, null, 15) : null;
+            double feet = sol == null ? 200 : sol.FeetSigMm, deg = sol == null ? 20 : sol.MountSigDeg;
+            double want = Math.Min(Math.Log(200 / Math.Max(1, feet)) / Math.Log(200 / LockFeetMm), Math.Log(20 / Math.Max(0.05, deg)) / Math.Log(20 / LockMountDeg));
+            Progress = Math.Max(0, Math.Min(1, want));
+            StatusText = NodDeg < 12 ? "请上下点头" : TurnDeg < 20 ? "请左右转头" : "请慢慢左右转头、上下点头";
+            if (sol == null || feet > LockFeetMm || deg > LockMountDeg || sol.RmsPosMm > 25 || sol.RmsRotDeg > 3 || sol.Inliers < 0.7 * sol.Count || lag.Loose) return false;
+            // The delay is measured from the same movement; the first solution should not be made with a wrong one
+            if (!LatencyKnown && !force && head.Count < 90) return false;
+
+            Take(sol);
+            MountConfirmed = true;
+            relock = false;
+            HasValidSolution = true;
+            SE3 w; double sp, sr;
+            if (!Average(now, YawTau, PosTau, 1e9, false, out w, out sp, out sr)) return false;
+            return Snap(w, "已对准");
+        }
+
+        void Take(CalSolution sol)
+        {
+            MountTransform = sol.Mount;
+            tiltX = sol.TiltX; tiltZ = sol.TiltZ;
+            RmsPosMm = sol.RmsPosMm; RmsRotDeg = sol.RmsRotDeg; InlierCount = sol.Inliers;
+        }
+
+        bool Snap(SE3 w, string text)
+        {
+            WorldTransform = w;
+            LastUpdateWasSnap = true;
+            LiveErrorMm = far = 0;
+            badSince = -1;
+            StatusText = text;
+            return true;
+        }
+
+        void Lose(string why)
+        {
+            relock = true;
+            MountConfirmed = false;
+            prior.Mount = null;
+            sections.Clear();
+            badSince = -1;
+            Progress = 0;
+            StatusText = why;
+        }
+
+        // ---- remembered mount: the first half second gives the offset
+
+        bool Begin(double now)
+        {
+            if (frames.Count < 8 || now - frames[0].T < 0.5) return false;
+            // While the delay is unknown, a moving head would give a wrong offset. The same movement soon gives the delay away.
+            var a = frames[Math.Max(0, frames.Count - 40)];
+            var b = frames[frames.Count - 1];
+            if (!LatencyKnown && now - frames[0].T < 5 && (Quat.AngleDeg(a.Ref.R, b.Ref.R) > 2 || (a.Ref.T - b.Ref.T).Norm() > 0.02)) return false;
+            if (lag.Loose) { MountUnverified = false; Lose("这台 UTK 没有跟着头显动"); return false; }
+
+            var sol = CalSolver.Solve(sections, prior, null, 12);
+            if (sol == null) return false;
+            double off = (MountTransform.R.Conjugate() * sol.Mount.R).Log().Norm(), tilt = new Vec3(sol.TiltX - prior.TiltX, 0, sol.TiltZ - prior.TiltZ).Norm();
+            if (off > 8 * Deg || tilt > 1.2 * Deg || sol.RmsPosMm > 30)
+            {
+                // It sits quite differently today, or not on the headset at all
+                MountUnverified = false;
+                MountRejected = true;
+                HasValidSolution = false;
+                Lose("佩戴位置和上次不同，请左右转头、上下点头");
                 return false;
             }
-            if (jumpBadSince < 0) jumpBadSince = now;
-            jumpBuf.Add(new JumpFrame { T = now, Pred = pred, Tgt = tgt });
-            double hold = mountUnverified ? JumpHoldFastSec : JumpHoldSec;
-            while (jumpBuf.Count > 0 && now - jumpBuf[0].T > hold * 1.5) jumpBuf.RemoveAt(0);
+            Take(sol);
+            SE3 w; double sp, sr;
+            if (!Average(now, YawTau, PosTau, 1e9, false, out w, out sp, out sr)) return false;
+            MountUnverified = false;
+            return Snap(w, "已用上次的佩戴位置对齐");
+        }
 
-            if (jumpBuf.Count >= 12 && now - jumpBuf[0].T >= hold)
+        // ---- offset
+
+        // Average over the frames of the last seconds. soft: frames that disagree with the present offset count less.
+        bool Average(double now, double yawTau, double posTau, double within, bool soft, out SE3 world, out double scatterP, out double scatterR)
+        {
+            world = WorldTransform; scatterP = scatterR = 0;
+            int first = frames.Count;
+            while (first > 0 && now - frames[first - 1].T <= within) first--;
+            int n = frames.Count - first;
+            if (n < 5) return false;
+            SE3 m = MountTransform, cur = WorldTransform;
+            Quat tilt = Quat.Exp(new Vec3(tiltX, 0, tiltZ)), back = tilt.Conjugate();
+            double c = 0, s = 0, wSum = 0;
+            Vec3 center = Vec3.Zero, want = Vec3.Zero;
+            for (int i = first; i < frames.Count; i++)
             {
-                SE3 w;
-                if (SteadyWorld(out w))
+                var p = frames[i];
+                double keep = 1;
+                if (soft)
                 {
-                    WorldTransform = w;
-                    LiveErrorMm = 0;
-                    reservoir.Clear();          // samples from before the jump no longer apply
-                    replaceCursor = 0;
-                    driftStreak = 0;
-                    mountDriftStreak = 0;
-                    jumpBuf.Clear();
-                    jumpBadSince = -1;
-                    if (!mountUnverified) JumpCount++;
-                    // Two jumps close together are no recentering: the remembered mount is wrong. Learn it again.
-                    if (!mountUnverified && now - lastSnapTime < 20.0) relock = true;
-                    lastSnapTime = now;
-                    mountUnverified = false;
-                    LastUpdateWasSnap = true;
-                    StatusText = relock ? "追踪器的佩戴位置变了，正在重新学习（请左右转头、点头）" : "位置已自动对齐，持续校准中";
-                    return true;
+                    double d = (cur.R.Rotate(p.Tgt.T) + cur.T - p.Ref.T - p.Ref.R.Rotate(m.T)).NormSq() / (0.03 * 0.03);
+                    keep = 1 / (1 + d * d);
+                }
+                double age = now - p.T;
+                double wy = keep * Math.Exp(-age / yawTau) / (p.SigR * p.SigR), wp = keep * Math.Exp(-age / posTau) / (p.SigP * p.SigP);
+                double y = CalSolver.YawOf(p.Ref.R * m.R * p.Tgt.R.Conjugate() * back);
+                c += wy * Math.Cos(y); s += wy * Math.Sin(y);
+                wSum += wp;
+                center = center + p.Tgt.T * wp;
+                want = want + (p.Ref.T + p.Ref.R.Rotate(m.T)) * wp;
+            }
+            if (wSum <= 0 || c == 0 && s == 0) return false;
+            Quat r = Quat.Exp(new Vec3(0, Math.Atan2(s, c), 0)) * tilt;
+            world = new SE3(r, want * (1 / wSum) - r.Rotate(center * (1 / wSum)));
+            double sp = 0, sr = 0;
+            for (int i = first; i < frames.Count; i++)
+            {
+                var p = frames[i];
+                sp += (world.R.Rotate(p.Tgt.T) + world.T - p.Ref.T - p.Ref.R.Rotate(m.T)).NormSq();
+                double a = Quat.AngleDeg(world.R * p.Tgt.R, p.Ref.R * m.R);
+                sr += a * a;
+            }
+            scatterP = Math.Sqrt(sp / n); scatterR = Math.Sqrt(sr / n);
+            return true;
+        }
+
+        // How far apart two offsets are where the player is
+        double Apart(SE3 a, SE3 b, out double deg)
+        {
+            Vec3 p = frames[frames.Count - 1].Tgt.T;
+            deg = Quat.AngleDeg(a.R, b.R);
+            return (a.R.Rotate(p) + a.T - b.R.Rotate(p) - b.T).Norm();
+        }
+
+        bool Track(double now)
+        {
+            SE3 recent, w;
+            double sp, sr, deg;
+            // Millimetres are averaged over many seconds; if the last second is further off, it is followed sooner
+            if (Average(now, 1.0, 1.0, 3.0, true, out recent, out sp, out sr))
+            {
+                double d = Apart(recent, WorldTransform, out deg) * 1000;
+                far += (d - far) * 0.05;
+            }
+            double hurry = 1 / (1 + (far / 12) * (far / 12));
+            if (!Average(now, Math.Max(2, YawTau * hurry), Math.Max(1.2, PosTau * hurry), 1e9, true, out w, out sp, out sr)) return false;
+            double mm = Apart(w, WorldTransform, out deg) * 1000;
+            LiveErrorMm = LiveErrorMm * 0.9 + mm * 0.1;
+            if (mm < 0.05 && deg < 0.005) return false;
+            // Glide there, so that a better mount does not make anything hop
+            WorldTransform = SE3.Blend(WorldTransform, w, 0.15);
+            if (badSince < 0) StatusText = "持续校准中";
+            return true;
+        }
+
+        // ---- sudden changes
+
+        bool LookForJump(double now)
+        {
+            int n = 0, off = 0;
+            SE3 m = MountTransform, cur = WorldTransform;
+            for (int i = frames.Count - 1; i >= 0 && now - frames[i].T <= JumpSec; i--)
+            {
+                var p = frames[i];
+                n++;
+                double slack = 1 + (p.SigP / 0.0015 - 1) * 0.5;       // in fast movement more is normal
+                if ((cur.R.Rotate(p.Tgt.T) + cur.T - p.Ref.T - p.Ref.R.Rotate(m.T)).Norm() > JumpPos * slack ||
+                    Quat.AngleDeg(cur.R * p.Tgt.R, p.Ref.R * m.R) * Deg > JumpRot * slack) off++;
+            }
+            if (n < 8 || off < 0.9 * n)
+            {
+                // Right after the headset was recentered there is no need to wait
+                if (!(now - refStep > 0.25 && now - refStep < 2.0 && OffSince(refStep + 0.03))) { badSince = -1; return false; }
+                n = 0;
+                for (int i = frames.Count - 1; i >= 0 && frames[i].T > refStep + 0.03; i--) n++;
+                if (n < 5) return false;
+            }
+            if (badSince < 0) badSince = now;
+            // A tracker that leapt by itself often returns within a second or two
+            if (tgtStep > refStep + 0.3 && now - tgtStep < 2.5) return false;
+
+            SE3 w; double sp, sr;
+            var a = frames[Math.Max(0, frames.Count - n)]; var b = frames[frames.Count - 1];
+            bool moving = Quat.AngleDeg(a.Ref.R, b.Ref.R) > 2 || (a.Ref.T - b.Ref.T).Norm() > 0.02;
+            if (!LatencyKnown && moving && now - badSince < 5) return false;
+
+            // Which way is up? Recentering the headset cannot tilt the world. If the tracker seems tilted, it is the tracker that moved.
+            Vec3 lean = Vec3.Zero;
+            int first = frames.Count - n;
+            for (int i = first; i < frames.Count; i++)
+            {
+                var p = frames[i];
+                lean = lean + (p.Ref.R * m.R * p.Tgt.R.Conjugate()).Rotate(new Vec3(0, 1, 0)) - cur.R.Rotate(new Vec3(0, 1, 0));
+            }
+            double tilted = (lean * (1.0 / n)).Norm();
+            if (!Average(now, 1e9, 1e9, now - frames[first].T + 0.001, false, out w, out sp, out sr)) return false;
+            double deg, apart = Apart(w, cur, out deg);
+            if (tilted > 1.2 * Deg && apart < 0.15)
+            {
+                // The world is where it was, so it tells where the tracker is now
+                var qs = new List<Quat>(); Vec3 t = Vec3.Zero;
+                for (int i = first; i < frames.Count; i++) { SE3 k = frames[i].Ref.Inverse() * cur * frames[i].Tgt; qs.Add(k.R); t = t + k.T; }
+                var mean = new SE3(LinearMath.MeanQuat(qs, null), t * (1.0 / n));
+                double worstP = 0, worstR = 0;
+                for (int i = first; i < frames.Count; i++)
+                {
+                    SE3 k = frames[i].Ref.Inverse() * cur * frames[i].Tgt;
+                    worstP = Math.Max(worstP, (k.T - mean.T).Norm()); worstR = Math.Max(worstR, Quat.AngleDeg(k.R, mean.R));
+                }
+                if (worstP < 0.02 && worstR < 2.5)
+                {
+                    MountTransform = mean;
+                    prior = new CalPrior { Mount = mean, SigP = 0.005, SigR = 1.5 * Deg, TiltX = tiltX, TiltZ = tiltZ, SigTilt = 0.15 * Deg };
+                    MountConfirmed = false;
+                    frames.RemoveRange(0, first);
+                    sections.Clear();
+                    NewSection(now);
+                    BumpCount++;
+                    badSince = -1;
+                    StatusText = "头显上的 UTK 挪动了，已自动修正";
+                    return false;
                 }
             }
-            if (now - jumpBadSince > MountWrongSec)
+            else if (sp < 0.02 && sr < 2.0)
             {
-                // No single world transform fits: the tracker sits differently on the headset than remembered.
-                relock = true;
-                mountUnverified = false;
-                reservoir.Clear();
-                replaceCursor = 0;
-                jumpBuf.Clear();
-                jumpBadSince = -1;
-                StatusText = "追踪器的佩戴位置变了，正在重新学习（请左右转头、点头）";
+                frames.RemoveRange(0, first);
+                NewSection(now);
+                JumpCount++;
+                return Snap(w, "位置已自动对齐");
             }
+            if (now - badSince > 5) Lose("UTK 的佩戴位置变了，请左右转头、上下点头");
             return false;
         }
 
-        // The world transform that explains all buffered frames, if one does.
-        bool SteadyWorld(out SE3 world)
+        // Do all frames since then disagree with the present offset?
+        bool OffSince(double t)
         {
-            var qs = new List<Quat>(jumpBuf.Count);
-            Vec3 pm = Vec3.Zero, tm = Vec3.Zero;
-            foreach (var f in jumpBuf)
+            int n = 0, off = 0;
+            SE3 m = MountTransform, cur = WorldTransform;
+            for (int i = frames.Count - 1; i >= 0 && frames[i].T > t; i--)
             {
-                qs.Add(f.Pred.R * f.Tgt.R.Conjugate());
-                pm = pm + f.Pred.T; tm = tm + f.Tgt.T;
+                var p = frames[i];
+                n++;
+                if ((cur.R.Rotate(p.Tgt.T) + cur.T - p.Ref.T - p.Ref.R.Rotate(m.T)).Norm() > JumpPos || Quat.AngleDeg(cur.R * p.Tgt.R, p.Ref.R * m.R) * Deg > JumpRot) off++;
             }
-            double k = 1.0 / jumpBuf.Count;
-            Quat r = LinearMath.MeanQuat(qs, null);
-            world = new SE3(r, pm * k - r.Rotate(tm * k));
-            foreach (var f in jumpBuf)
-            {
-                SE3 c = world * f.Tgt;
-                if ((c.T - f.Pred.T).Norm() > 0.03 || Quat.AngleDeg(c.R, f.Pred.R) > 2.0) return false;
-            }
-            return true;
+            return n >= 5 && off >= 0.9 * n;
         }
 
-        // Check both max rotation span and 2-axis rotation observability (prevents pure-yaw degeneracy)
-        bool CheckAngularObservability(out double maxSpanDeg, out double secondAxisDeg)
+        // ---- mount
+
+        void RefineMount(double now, bool force)
         {
-            return RotationCoverage(reservoir, out maxSpanDeg, out secondAxisDeg);
-        }
-
-        public static bool RotationCoverage(List<CalSample> reservoir, out double maxSpanDeg, out double secondAxisDeg)
-        {
-            maxSpanDeg = 0;
-            secondAxisDeg = 0;
-            int n = reservoir.Count;
-            if (n < 10) return false;
-
-            // Compute covariance of relative rotation axis vectors log(R0^T * Ri)
-            Quat r0Inv = reservoir[0].RefPose.R.Conjugate();
-            double c00 = 0, c01 = 0, c02 = 0, c11 = 0, c12 = 0, c22 = 0;
-            int step = Math.Max(1, n / 48);
-            int cnt = 0;
-            for (int i = 0; i < n; i += step)
+            if (!force && (now - lastSolve < 1.0 || freshKeys < 4)) return;
+            lastSolve = now;
+            freshKeys = 0;
+            var begin = new CalSolution { Mount = MountTransform, TiltX = tiltX, TiltZ = tiltZ };
+            var sol = CalSolver.Solve(sections, prior, begin, 8);
+            if (sol == null) return;
+            // Does it fit badly? Then perhaps another mount altogether fits better.
+            if ((sol.RmsPosMm > 12 || sol.RmsRotDeg > 1.5 || sol.Inliers < 0.8 * sol.Count) && now - lastLook > 3)
             {
-                Vec3 v = (r0Inv * reservoir[i].RefPose.R).Log();
-                c00 += v.X * v.X; c01 += v.X * v.Y; c02 += v.X * v.Z;
-                c11 += v.Y * v.Y; c12 += v.Y * v.Z; c22 += v.Z * v.Z;
-                cnt++;
-                for (int j = i + step; j < n; j += step)
+                lastLook = now;
+                var free = new CalPrior { TiltX = prior.TiltX, TiltZ = prior.TiltZ, SigTilt = prior.SigTilt };
+                var other = CalSolver.Solve(sections, free, null, 15);
+                if (other != null && other.FeetSigMm < LockFeetMm && other.MountSigDeg < LockMountDeg && other.RmsPosMm < 25 &&
+                    other.Inliers >= sol.Inliers && (other.RmsPosMm < 0.6 * sol.RmsPosMm || other.Inliers > 1.2 * sol.Inliers))
                 {
-                    double ang = Quat.AngleDeg(reservoir[i].RefPose.R, reservoir[j].RefPose.R);
-                    if (ang > maxSpanDeg) maxSpanDeg = ang;
+                    sol = other;
+                    prior = free;
                 }
             }
-            if (cnt < 6) return false;
-            c00 /= cnt; c01 /= cnt; c02 /= cnt; c11 /= cnt; c12 /= cnt; c22 /= cnt;
-            // Trace and Frobenius norm give an exact lower bound on the 2nd eigenvalue:
-            // For PSD 3x3 matrix, sum(lam_i)=tr, sum(lam_i^2)=frob2. If rank-1, frob2 == tr^2.
-            double tr = c00 + c11 + c22;
-            double frob2 = c00 * c00 + c11 * c11 + c22 * c22 + 2.0 * (c01 * c01 + c02 * c02 + c12 * c12);
-            double offRank1 = Math.Max(0.0, tr * tr - frob2);
-            // lam2 >= offRank1 / (2 * tr) -> std dev along 2nd principal axis in deg (approx 2*sigma span)
-            double lam2Approx = tr > 1e-9 ? (offRank1 / (2.0 * tr)) : 0.0;
-            secondAxisDeg = Math.Sqrt(Math.Max(0.0, lam2Approx)) * (180.0 / Math.PI) * 2.0;
-            return maxSpanDeg >= 25.0 && secondAxisDeg >= 8.0;
-        }
-
-        void UpdateOnlineLatencyEstimate(SE3 w, SE3 m, double nowSec)
-        {
-            // Periodically refine Wi-Fi latency offset in [-20ms, +60ms] using samples covered by refHistory
-            if (refHistory.Count < 20) return;
-            if (lastLatencySweepTime > 0 && (nowSec - lastLatencySweepTime) < 2.0) return;
-            double tMin = refHistory[0].T;
-            double tMax = refHistory[refHistory.Count - 1].T;
-            var recentIdx = new List<int>();
-            for (int i = 0; i < reservoir.Count; i++)
-                if (reservoir[i].TimeSec >= tMin + 0.065 && reservoir[i].TimeSec <= tMax - 0.025)
-                    recentIdx.Add(i);
-            if (recentIdx.Count < 12) return;
-
-            bool firstSweep = (lastLatencySweepTime == 0);
-            lastLatencySweepTime = nowSec;
-            double bestDt = EstimatedLatencyMs * 0.001;
-            double bestCost = double.MaxValue;
-            // Coarse 4ms sweep then fine 1ms sweep around best
-            for (int ms = -20; ms <= 60; ms += 4)
-            {
-                double dt = ms * 0.001;
-                double cost = EvalLatencyCost(w, m, recentIdx, dt);
-                if (cost < bestCost) { bestCost = cost; bestDt = dt; }
-            }
-            double coarseBest = bestDt;
-            for (int k = -3; k <= 3; k++)
-            {
-                double dt = coarseBest + k * 0.001;
-                double cost = EvalLatencyCost(w, m, recentIdx, dt);
-                if (cost < bestCost) { bestCost = cost; bestDt = dt; }
-            }
-
-            double prevMs = EstimatedLatencyMs;
-            double targetMs = bestDt * 1000.0;
-            EstimatedLatencyMs = firstSweep ? targetMs : (EstimatedLatencyMs * 0.5 + targetMs * 0.5);
-
-            // Re-align all reservoir samples covered by refHistory to the refined latency!
-            if (Math.Abs(EstimatedLatencyMs - prevMs) >= 1.5)
-            {
-                double alignedDt = EstimatedLatencyMs * 0.001;
-                for (int k = 0; k < recentIdx.Count; k++)
-                {
-                    int idx = recentIdx[k];
-                    var s = reservoir[idx];
-                    s.RefPose = InterpRefHistory(s.TimeSec - alignedDt, s.RefPose);
-                    reservoir[idx] = s;
-                }
-            }
-        }
-
-        double EvalLatencyCost(SE3 w, SE3 m, List<int> indices, double dt)
-        {
-            double cost = 0;
-            for (int k = 0; k < indices.Count; k++)
-            {
-                var s = reservoir[indices[k]];
-                s.RefPose = InterpRefHistory(s.TimeSec - dt, s.RefPose);
-                double[] r = EvalResidual(w, m, s);
-                double pe = Math.Sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) / HuberPosM;
-                double re = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / (RotWeight * HuberRotRad);
-                cost += Math.Log(1.0 + pe * pe) + Math.Log(1.0 + re * re);
-            }
-            return cost;
-        }
-
-        bool SolveAndUpdate(double nowSec, bool forceSnap)
-        {
-            double maxSpan, secondAxis;
-            bool obsOk = CheckAngularObservability(out maxSpan, out secondAxis);
-            MaxAngleSpanDeg = maxSpan;
-            SecondAxisDeg = secondAxis;
-            if ((!HasValidSolution || relock) && !obsOk)
-            {
-                StatusText = maxSpan < 25.0
-                    ? ("转动幅度不足 (" + maxSpan.ToString("F0") + "°/25°)，请多转头")
-                    : ("需多轴旋转（请上下轻点头，副轴 " + secondAxis.ToString("F0") + "°/8°）");
-                return false;
-            }
-            if (!obsOk)
-            {
-                // Turning about one axis only cannot tell the mount offset from the world offset: keep what we have.
-                StatusText = "校准保持中，正常活动时会自动微调";
-                return false;
-            }
-
-            SE3 initW, initM;
-            bool isWarm = HasValidSolution && !forceSnap;
-            if (isWarm)
-            {
-                initW = WorldTransform;
-                initM = MountTransform;
-            }
-            else
-            {
-                if (!SolveClosedFormInitial(out initW, out initM))
-                {
-                    StatusText = "等待更多旋转视角以锁定初始校准…";
-                    return false;
-                }
-            }
-
-            // Nonlinear 12-DOF Levenberg-Marquardt with Cauchy IRLS
-            SE3 candW, candM;
-            double rmsPos, rmsRot;
-            int inliers;
-            int lmIters = isWarm ? 10 : 22;
-            if (!RefineLevenbergMarquardt(initW, initM, lmIters, out candW, out candM, out rmsPos, out rmsRot, out inliers) && !isWarm)
-            {
-                StatusText = "样本还不一致，继续采集中…";
-                return false;
-            }
-
-            // Tight quality gate (<= 35 mm / 2.8 deg)
-            if (rmsPos > 0.035 || rmsRot > 2.8)
-            {
-                if (isWarm && SolveClosedFormInitial(out initW, out initM) &&
-                    RefineLevenbergMarquardt(initW, initM, 22, out candW, out candM, out rmsPos, out rmsRot, out inliers) &&
-                    rmsPos <= 0.035 && rmsRot <= 2.8)
-                {
-                    // recovered from fresh closed-form init
-                }
-                else
-                {
-                    StatusText = "样本残差偏高 (" + (rmsPos * 1000.0).ToString("F1") + "mm)，继续采样过滤中…";
-                    return false;
-                }
-            }
-
-            RmsPosMm = rmsPos * 1000.0;
-            RmsRotDeg = rmsRot;
-            InlierCount = inliers;
-            UpdateOnlineLatencyEstimate(candW, candM, nowSec);
-
-            // A clean solution that keeps asking for another mount: the tracker was moved on the headset.
-            bool mountMoved = isWarm && rmsPos < 0.015 && rmsRot < 1.5 &&
-                ((candM.T - MountTransform.T).Norm() > 0.02 || Quat.AngleDeg(candM.R, MountTransform.R) > 3.0);
-            mountDriftStreak = mountMoved ? mountDriftStreak + 1 : 0;
-
-            if (!HasValidSolution || forceSnap || mountDriftStreak >= 3)
-            {
-                WorldTransform = candW;
-                MountTransform = candM;
-                HasValidSolution = true;
-                relock = false;
-                mountDriftStreak = 0;
-                LastUpdateWasSnap = true;
-                LiveErrorMm = 0;
-                driftStreak = 0;
-                StatusText = "已锁定校准 (" + inliers + "内点) · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
-                return true;
-            }
-
-            // Adaptive dual-rate smoothing + per-step jump clamp (guarantees zero sudden jumps!)
-            double deltaPos = (candW.T - WorldTransform.T).Norm();
-            double deltaRot = Quat.AngleDeg(candW.R, WorldTransform.R);
-            double alpha;
-            if (deltaPos < 0.002 && deltaRot < 0.2)
-            {
-                driftStreak = 0;
-                alpha = 0.03; // micro deadband smoothing
-            }
-            else if (deltaPos > 0.015 || deltaRot > 1.0)
-            {
-                driftStreak++;
-                // Require 4 consecutive consistent drift solves before adapting faster
-                alpha = driftStreak >= 4 ? 0.18 : 0.05;
-            }
-            else
-            {
-                driftStreak = 0;
-                alpha = 0.08;
-            }
-
-            // Hard per-step clamp: never jump > 8 mm or > 0.5 deg in a single continuous update
-            if (deltaPos > 1e-6) alpha = Math.Min(alpha, 0.008 / deltaPos);
-            if (deltaRot > 1e-6) alpha = Math.Min(alpha, 0.50 / deltaRot);
-            alpha = Math.Max(0.01, Math.Min(1.0, alpha));
-
-            WorldTransform = SE3.Blend(WorldTransform, candW, alpha);
-            MountTransform = SE3.Blend(MountTransform, candM, alpha);
-            StatusText = "持续校准中 (" + inliers + "/" + reservoir.Count + "点) · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
-            return true;
-        }
-
-        // Closed-form Hand-Eye initialization (strided well-spaced pairs up to 320 pairs):
-        // 1) Relative rotation axes: log(dR_ref) = R_m * log(dR_target) -> Horn's 4x4 closed-form R_m
-        // 2) R_w = Markley mean of R_ref * R_m * R_target^T
-        // 3) Exact 6x6 least-squares for (t_w, t_m): t_w - R_ref * t_m = t_ref - R_w * t_target
-        bool SolveClosedFormInitial(out SE3 world, out SE3 mount)
-        {
-            world = SE3.Identity;
-            mount = SE3.Identity;
-            int n = reservoir.Count;
-            var srcAxes = new List<Vec3>();
-            var dstAxes = new List<Vec3>();
-            var wts = new List<double>();
-            int stride = Math.Max(1, n / 48);
-
-            for (int i = 0; i < n; i += stride)
-            {
-                for (int j = i + stride; j < n; j += stride)
-                {
-                    Quat dRef = reservoir[i].RefPose.R.Conjugate() * reservoir[j].RefPose.R;
-                    Quat dTgt = reservoir[i].TargetPose.R.Conjugate() * reservoir[j].TargetPose.R;
-                    Vec3 aRef = dRef.Log();
-                    Vec3 aTgt = dTgt.Log();
-                    double angRef = aRef.Norm();
-                    double angTgt = aTgt.Norm();
-                    if (angRef < 0.14 || angTgt < 0.14) continue; // >= ~8 deg
-                    // Reject pairs whose rotation magnitudes disagree wildly (outlier guard)
-                    if (Math.Abs(angRef - angTgt) > 0.15) continue;
-                    srcAxes.Add(aTgt.Normalized());
-                    dstAxes.Add(aRef.Normalized());
-                    wts.Add(Math.Min(angRef, angTgt));
-                    if (srcAxes.Count >= 320) break;
-                }
-                if (srcAxes.Count >= 320) break;
-            }
-            if (srcAxes.Count < 6) return false;
-
-            Quat Rm = LinearMath.SolveHornRotation(srcAxes, dstAxes, wts);
-
-            var rwList = new List<Quat>(n);
-            for (int i = 0; i < n; i++)
-                rwList.Add(reservoir[i].RefPose.R * Rm * reservoir[i].TargetPose.R.Conjugate());
-            Quat Rw = LinearMath.MeanQuat(rwList, null);
-
-            // Exact 6x6 normal equations for [tw(0..2), tm(3..5)]: tw - R_ref * tm = t_ref - Rw * t_tgt
-            double[,] AtA = new double[6, 6];
-            double[] Atb = new double[6];
-            for (int i = 0; i < n; i++)
-            {
-                Vec3 rhs = reservoir[i].RefPose.T - Rw.Rotate(reservoir[i].TargetPose.T);
-                Vec3 c0 = reservoir[i].RefPose.R.Rotate(new Vec3(1, 0, 0));
-                Vec3 c1 = reservoir[i].RefPose.R.Rotate(new Vec3(0, 1, 0));
-                Vec3 c2 = reservoir[i].RefPose.R.Rotate(new Vec3(0, 0, 1));
-                double[,] row = new double[3, 6]
-                {
-                    { 1, 0, 0, -c0.X, -c1.X, -c2.X },
-                    { 0, 1, 0, -c0.Y, -c1.Y, -c2.Y },
-                    { 0, 0, 1, -c0.Z, -c1.Z, -c2.Z }
-                };
-                double[] rvec = { rhs.X, rhs.Y, rhs.Z };
-                for (int k = 0; k < 3; k++)
-                    for (int a = 0; a < 6; a++)
-                    {
-                        Atb[a] += row[k, a] * rvec[k];
-                        for (int b = 0; b < 6; b++) AtA[a, b] += row[k, a] * row[k, b];
-                    }
-            }
-            for (int d = 0; d < 6; d++) AtA[d, d] += 1e-6;
-            double[] sol;
-            if (!LinearMath.SolveLinear(AtA, Atb, out sol)) return false;
-
-            world = new SE3(Rw, new Vec3(sol[0], sol[1], sol[2]));
-            mount = new SE3(Rm, new Vec3(sol[3], sol[4], sol[5]));
-            return true;
-        }
-
-        // 12-DOF Levenberg-Marquardt with Cauchy IRLS on SE(3) x SE(3)
-        bool RefineLevenbergMarquardt(
-            SE3 w0, SE3 m0, int maxIters,
-            out SE3 outW, out SE3 outM, out double rmsPos, out double rmsRotDeg, out int inliers)
-        {
-            SE3 curW = w0, curM = m0;
-            double lambda = 1e-3;
-            int n = reservoir.Count;
-            const double eps = 1e-6;
-
-            for (int iter = 0; iter < maxIters; iter++)
-            {
-                double[,] H = new double[12, 12];
-                double[] g = new double[12];
-                double cost = EvalTotalCost(curW, curM);
-
-                for (int i = 0; i < n; i++)
-                {
-                    double[] r0 = EvalResidual(curW, curM, reservoir[i]);
-                    double posErr = Math.Sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
-                    double rotErr = Math.Sqrt(r0[3] * r0[3] + r0[4] * r0[4] + r0[5] * r0[5]) / RotWeight;
-                    double rpRatio = posErr / HuberPosM;
-                    double rrRatio = rotErr / HuberRotRad;
-                    double wp = 1.0 / (1.0 + rpRatio * rpRatio);
-                    double wr = 1.0 / (1.0 + rrRatio * rrRatio);
-                    double[] w6 = { wp, wp, wp, wr, wr, wr };
-
-                    double[,] J = new double[6, 12];
-                    for (int p = 0; p < 12; p++)
-                    {
-                        SE3 pw, pm;
-                        Perturb(curW, curM, p, eps, out pw, out pm);
-                        double[] rp = EvalResidual(pw, pm, reservoir[i]);
-                        for (int k = 0; k < 6; k++) J[k, p] = (rp[k] - r0[k]) / eps;
-                    }
-
-                    for (int a = 0; a < 12; a++)
-                    {
-                        double ga = 0;
-                        for (int k = 0; k < 6; k++) ga += w6[k] * J[k, a] * r0[k];
-                        g[a] -= ga;
-                        for (int b = a; b < 12; b++)
-                        {
-                            double hab = 0;
-                            for (int k = 0; k < 6; k++) hab += w6[k] * J[k, a] * J[k, b];
-                            H[a, b] += hab;
-                        }
-                    }
-                }
-                for (int a = 0; a < 12; a++)
-                {
-                    for (int b = 0; b < a; b++) H[a, b] = H[b, a];
-                    H[a, a] += lambda * (H[a, a] + 1e-4);
-                }
-
-                double[] dx;
-                if (!LinearMath.SolveLinear(H, g, out dx))
-                {
-                    lambda *= 10.0;
-                    continue;
-                }
-
-                SE3 nextW, nextM;
-                ApplyStep(curW, curM, dx, out nextW, out nextM);
-                double nextCost = EvalTotalCost(nextW, nextM);
-                if (nextCost < cost)
-                {
-                    curW = nextW; curM = nextM;
-                    lambda = Math.Max(1e-6, lambda * 0.35);
-                    double stepNorm = 0;
-                    for (int k = 0; k < 12; k++) stepNorm += dx[k] * dx[k];
-                    if (stepNorm < 1e-11) break;
-                }
-                else
-                {
-                    lambda = Math.Min(1e4, lambda * 5.0);
-                }
-            }
-
-            // Compute robust inlier RMS (rejecting outliers > 4 * Cauchy scale, requiring >= 68% inliers)
-            double sumP2 = 0, sumR2 = 0;
-            inliers = 0;
-            for (int i = 0; i < n; i++)
-            {
-                double[] r = EvalResidual(curW, curM, reservoir[i]);
-                double p2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
-                double rRad = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / RotWeight;
-                if (Math.Sqrt(p2) <= HuberPosM * 4.0 && rRad <= HuberRotRad * 4.0)
-                {
-                    sumP2 += p2;
-                    sumR2 += rRad * rRad;
-                    inliers++;
-                }
-            }
-            outW = curW; outM = curM;
-            if (inliers < Math.Max(20, (int)(n * 0.68)))
-            {
-                rmsPos = 999; rmsRotDeg = 999;
-                return false;
-            }
-            rmsPos = Math.Sqrt(sumP2 / inliers);
-            rmsRotDeg = Math.Sqrt(sumR2 / inliers) * (180.0 / Math.PI);
-            return true;
-        }
-
-        double EvalTotalCost(SE3 w, SE3 m)
-        {
-            double c = 0;
-            for (int i = 0; i < reservoir.Count; i++)
-            {
-                double[] r = EvalResidual(w, m, reservoir[i]);
-                double posErr = Math.Sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
-                double rotErr = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / RotWeight;
-                double rp = posErr / HuberPosM;
-                double rr = rotErr / HuberRotRad;
-                c += 0.5 * HuberPosM * HuberPosM * Math.Log(1.0 + rp * rp);
-                c += 0.5 * (HuberRotRad * RotWeight) * (HuberRotRad * RotWeight) * Math.Log(1.0 + rr * rr);
-            }
-            return c;
-        }
-
-        static double[] EvalResidual(SE3 w, SE3 m, CalSample s)
-        {
-            Vec3 lhsP = w.R.Rotate(s.TargetPose.T) + w.T;
-            Vec3 rhsP = s.RefPose.R.Rotate(m.T) + s.RefPose.T;
-            Vec3 dp = lhsP - rhsP;
-
-            Quat lhsR = w.R * s.TargetPose.R;
-            Quat rhsR = s.RefPose.R * m.R;
-            Vec3 dr = (rhsR.Conjugate() * lhsR).Log() * RotWeight;
-            return new[] { dp.X, dp.Y, dp.Z, dr.X, dr.Y, dr.Z };
-        }
-
-        static void Perturb(SE3 w, SE3 m, int idx, double eps, out SE3 pw, out SE3 pm)
-        {
-            double[] d = new double[12];
-            d[idx] = eps;
-            ApplyStep(w, m, d, out pw, out pm);
-        }
-
-        static void ApplyStep(SE3 w, SE3 m, double[] dx, out SE3 pw, out SE3 pm)
-        {
-            Quat rw = Quat.Exp(new Vec3(dx[0], dx[1], dx[2])) * w.R;
-            Vec3 tw = w.T + new Vec3(dx[3], dx[4], dx[5]);
-            Quat rm = Quat.Exp(new Vec3(dx[6], dx[7], dx[8])) * m.R;
-            Vec3 tm = m.T + new Vec3(dx[9], dx[10], dx[11]);
-            pw = new SE3(rw, tw);
-            pm = new SE3(rm, tm);
+            if (sol.RmsPosMm > 40 || sol.FeetSigMm > 900) return;
+            Take(sol);
+            if (sol.MountSigDeg < 0.8 && sol.MountSigMm < 8) MountConfirmed = true;
         }
     }
-
-    // High-accuracy Batch Hand-Controller + UTK Calibrator (WaveHub / SpaceCalibrator style).
-    // Improvements over basic SpaceCalibrator:
-    //   1. Collects 150 / 250 / 450 dense samples cleanly BEFORE touching the driver (zero feedback corruption)
-    //   2. Records full 60Hz timestamped controller stream & automatically optimizes Wi-Fi latency offset dt in [-60, +60] ms
-    //   3. RANSAC-Horn rotation consensus + IRLS 6x6 exact linear translation + 30-iter 12-DOF LM with Cauchy IRLS
+    // One calibration: the tracker is held against a controller or the headset, both are moved together, then it is solved in one go.
     public class BatchHandCalibrator
     {
+        const double Deg = Math.PI / 180;
+        const double GoodFeetMm = 7.0, FairFeetMm = 12.0, MinSec = 5.0;
         struct TimedPose { public double T; public SE3 Pose; }
-        readonly List<TimedPose> refStream = new List<TimedPose>(4096);
-        readonly List<TimedPose> tgtStream = new List<TimedPose>(4096);
-        readonly List<CalSample> collected = new List<CalSample>(512);
-
-        bool hasLastTgt;
-        SE3 lastTgt;
-        double lastTgtTime;
+        readonly List<TimedPose> refs = new List<TimedPose>(4096);
+        readonly List<TimedPose> picked = new List<TimedPose>(1024);      // tracker poses worth using
+        readonly TurnLag lag = new TurnLag();
+        SE3 lastRef;
+        bool hasLast;
+        double lastLook;
+        CalSolution quick;
+        CalPrior prior = new CalPrior();
 
         public int TargetSamples { get; private set; }
-        public int CollectedCount { get { return collected.Count; } }
-        public double MaxAngleSpanDeg { get; private set; }
-        public double SecondAxisDeg { get; private set; }
-        public bool CoverageOk { get; private set; }   // turned about two axes: the solution is unique
+        public int CollectedCount { get { return picked.Count; } }
+        public double Progress { get; private set; }        // 0..1
+        public double NodDeg { get; private set; }
+        public double TurnDeg { get; private set; }
+        public bool NotRigid { get { return lag.Loose; } }
+        public bool Slipped { get; private set; }           // the tracker moved against the target meanwhile
         public double EstimatedLatencyMs { get; private set; }
         public double RmsPosMm { get; private set; }
         public double RmsRotDeg { get; private set; }
+        public double FeetSigMm { get; private set; }       // expected error at the player's feet
+        public double TiltX { get; private set; }           // of the UTK map, rad
+        public double TiltZ { get; private set; }
         public int InlierCount { get; private set; }
 
-        public BatchHandCalibrator(int targetSamples = 250)
-        {
-            TargetSamples = targetSamples;
-        }
+        public BatchHandCalibrator(int targetSamples = 250) { TargetSamples = targetSamples; }
 
-        public void Start(int targetSamples)
+        // mapTilt: of the UTK map, as found last time
+        public void Start(int targetSamples, Vec3? mapTilt = null)
         {
             TargetSamples = targetSamples;
-            refStream.Clear();
-            tgtStream.Clear();
-            collected.Clear();
-            hasLastTgt = false;
-            MaxAngleSpanDeg = 0;
-            SecondAxisDeg = 0;
-            CoverageOk = false;
-            EstimatedLatencyMs = 0;
-            RmsPosMm = 0;
-            RmsRotDeg = 0;
+            prior = CalPrior.FromTilt(mapTilt, 0.3);
+            refs.Clear(); picked.Clear(); lag.Clear();
+            hasLast = Slipped = false;
+            quick = null;
+            lastLook = 0;
             InlierCount = 0;
+            Progress = NodDeg = TurnDeg = EstimatedLatencyMs = RmsPosMm = RmsRotDeg = FeetSigMm = 0;
         }
 
-        // Feed every 60Hz frame while hand-calibrating. Returns true once TargetSamples diverse points are collected.
-        public bool FeedFrame(SE3 refPose, SE3 rawTgtPose, double nowSec)
+        // Feed every frame. Returns true once the movement was enough for a good result.
+        public bool FeedFrame(SE3 refPose, SE3 tgtPose, double now)
         {
-            refStream.Add(new TimedPose { T = nowSec, Pose = refPose });
-            tgtStream.Add(new TimedPose { T = nowSec, Pose = rawTgtPose });
+            refs.Add(new TimedPose { T = now, Pose = refPose });
+            lag.Feed(now, refPose.R, tgtPose.R);
+            if (hasLast && (refPose.T - lastRef.T).Norm() < 0.004 && Quat.AngleDeg(refPose.R, lastRef.R) < 1.2) return false;
+            lastRef = refPose; hasLast = true;
+            if (picked.Count < 6000) picked.Add(new TimedPose { T = now, Pose = tgtPose });
+            if (picked.Count < 40 || now - lastLook < 0.4) return false;
+            lastLook = now;
 
-            // Gate extreme whip speed (> 200 deg/s or > 2.5 m/s)
-            if (hasLastTgt)
-            {
-                double dt = nowSec - lastTgtTime;
-                if (dt > 0.002 && dt < 0.3)
-                {
-                    if (Quat.AngleDeg(lastTgt.R, rawTgtPose.R) / dt > 200.0 ||
-                        (rawTgtPose.T - lastTgt.T).Norm() / dt > 2.5)
-                    {
-                        lastTgt = rawTgtPose; lastTgtTime = nowSec;
-                        return false;
-                    }
-                }
-            }
-            lastTgt = rawTgtPose; lastTgtTime = nowSec; hasLastTgt = true;
-
-            // Accept sample whenever hand moved >= 4 mm or rotated >= 1.2 deg (dense yet non-static)
-            bool accept = collected.Count == 0;
-            if (!accept)
-            {
-                var prev = collected[collected.Count - 1];
-                if ((refPose.T - prev.RefPose.T).Norm() >= 0.004 || Quat.AngleDeg(refPose.R, prev.RefPose.R) >= 1.2)
-                    accept = true;
-            }
-            // Keep going past the target (up to twice as many) while the movement covers one axis only.
-            if (accept && collected.Count < TargetSamples * 2)
-            {
-                collected.Add(new CalSample { RefPose = refPose, TargetPose = rawTgtPose, TimeSec = nowSec });
-                if (collected.Count % 10 == 0 || collected.Count == TargetSamples)
-                {
-                    double span, second;
-                    CoverageOk = ContinuousCalEngine.RotationCoverage(collected, out span, out second);
-                    MaxAngleSpanDeg = span;
-                    SecondAxisDeg = second;
-                }
-            }
-            return collected.Count >= TargetSamples && (CoverageOk || collected.Count >= TargetSamples * 2);
+            var s = Section(lag.Known ? lag.Ms : 30, 160);
+            double nod, turn;
+            Spread(s, out nod, out turn);
+            NodDeg = nod; TurnDeg = turn;
+            quick = CalSolver.Solve(new[] { s }, prior, quick, quick == null ? 15 : 6);
+            double feet = quick == null ? 200 : quick.FeetSigMm;
+            bool fits = quick != null && quick.RmsPosMm < 30 && quick.Inliers > 0.6 * quick.Count;
+            if (!fits && quick != null) quick = null;       // begin afresh next time
+            double sec = now - refs[0].T;
+            Progress = Math.Max(0, Math.Min(0.99, Math.Min(sec / MinSec, Math.Log(200 / Math.Max(1, feet)) / Math.Log(200 / GoodFeetMm))));
+            if (!fits || sec < MinSec) return picked.Count >= TargetSamples * 8;
+            return feet <= GoodFeetMm && picked.Count >= TargetSamples / 2 || feet <= FairFeetMm && picked.Count >= TargetSamples * 2 || picked.Count >= TargetSamples * 8;
         }
 
-        SE3 InterpRef(double t)
+        // Range of looking up and down, and of turning, in degrees
+        public static void Spread(CalSection s, out double nod, out double turn)
         {
-            int n = refStream.Count;
-            if (n == 0) return SE3.Identity;
-            if (t <= refStream[0].T) return refStream[0].Pose;
-            if (t >= refStream[n - 1].T) return refStream[n - 1].Pose;
+            double up0 = 9, up1 = -9, ax = 0, az = 0, h0 = 9, h1 = -9;
+            foreach (var p in s.Pairs)
+            {
+                Vec3 f = p.Ref.R.Rotate(new Vec3(0, 0, -1));
+                double e = Math.Asin(Math.Max(-1, Math.Min(1, f.Y)));
+                up0 = Math.Min(up0, e); up1 = Math.Max(up1, e);
+                ax += f.X; az += f.Z;
+            }
+            double mid = Math.Atan2(ax, -az);
+            foreach (var p in s.Pairs)
+            {
+                Vec3 f = p.Ref.R.Rotate(new Vec3(0, 0, -1));
+                double d = Math.IEEERemainder(Math.Atan2(f.X, -f.Z) - mid, 2 * Math.PI);
+                h0 = Math.Min(h0, d); h1 = Math.Max(h1, d);
+            }
+            nod = s.Pairs.Count == 0 ? 0 : (up1 - up0) / Deg;
+            turn = s.Pairs.Count == 0 ? 0 : (h1 - h0) / Deg;
+        }
+
+        SE3 RefAt(double t)
+        {
+            int n = refs.Count;
+            if (t <= refs[0].T) return refs[0].Pose;
+            if (t >= refs[n - 1].T) return refs[n - 1].Pose;
             int lo = 0, hi = n - 1;
-            while (hi - lo > 1)
-            {
-                int mid = (lo + hi) >> 1;
-                if (refStream[mid].T <= t) lo = mid; else hi = mid;
-            }
-            double dt = refStream[hi].T - refStream[lo].T;
-            double u = dt > 1e-9 ? (t - refStream[lo].T) / dt : 0.0;
-            return SE3.Blend(refStream[lo].Pose, refStream[hi].Pose, u);
+            while (hi - lo > 1) { int m = (lo + hi) >> 1; if (refs[m].T <= t) lo = m; else hi = m; }
+            double dt = refs[hi].T - refs[lo].T;
+            return SE3.Blend(refs[lo].Pose, refs[hi].Pose, dt > 1e-9 ? (t - refs[lo].T) / dt : 0);
         }
 
-        List<CalSample> BuildAlignedSamples(double latencySec)
+        // The samples as pairs, for a given delay of the tracker
+        CalSection Section(double ms, int most)
         {
-            // If UTK lags controller by latencySec (>0), UTK pose at t matches controller pose at (t - latencySec)
-            var list = new List<CalSample>(collected.Count);
-            double tMin = refStream.Count > 0 ? refStream[0].T : 0;
-            double tMax = refStream.Count > 0 ? refStream[refStream.Count - 1].T : 0;
-            for (int i = 0; i < collected.Count; i++)
+            var s = new CalSection();
+            double first = refs[0].T, end = refs[refs.Count - 1].T;
+            double step = Math.Max(1.0, picked.Count / (double)most);
+            for (double k = 0; k < picked.Count; k += step)
             {
-                double tRef = collected[i].TimeSec - latencySec;
-                if (tRef < tMin || tRef > tMax) continue;
-                list.Add(new CalSample
-                {
-                    RefPose = InterpRef(tRef),
-                    TargetPose = collected[i].TargetPose,
-                    TimeSec = collected[i].TimeSec
-                });
+                var p = picked[(int)k];
+                double at = p.T - ms * 0.001;
+                if (at < first || at > end) continue;
+                double b = Math.Min(end, at + 0.025), a = Math.Max(first, b - 0.05), d = Math.Max(0.01, b - a);
+                SE3 x = RefAt(a), y = RefAt(b);
+                double speed = (y.T - x.T).Norm() / d, turn = Quat.AngleDeg(x.R, y.R) * Deg / d;
+                if (speed > 2.5 || turn > 6) continue;
+                s.Pairs.Add(PosePair.Make(p.T, RefAt(at), p.Pose, speed, turn));
             }
-            return list;
+            return s;
         }
 
         public bool Solve(out SE3 world, out SE3 mount)
         {
-            world = SE3.Identity; mount = SE3.Identity;
-            if (collected.Count < 30 || !CoverageOk) return false;
+            world = mount = SE3.Identity;
+            if (picked.Count < 30) return false;
 
-            // Step 1: Coarse latency sweep [-60ms, +60ms] in 10ms steps, then fine 2ms sweep around best
-            double bestLatency = 0;
-            double bestScore = double.MaxValue;
-            SE3 bestW = SE3.Identity, bestM = SE3.Identity;
-
-            double[] coarseOffsets = { -0.04, -0.02, 0.0, 0.015, 0.03, 0.045, 0.06 };
-            foreach (double dt in coarseOffsets)
+            // The delay with which everything fits best: around the measured one, or over the whole range
+            double lo = lag.Known ? lag.Ms - 24 : -40, hi = lag.Known ? lag.Ms + 24 : 160, step = lag.Known ? 4 : 10;
+            double best = 0, bestScore = double.MaxValue;
+            CalSolution sol = null;
+            for (int pass = 0; pass < 2; pass++)
             {
-                var samples = BuildAlignedSamples(dt);
-                SE3 w, m; double rmsP, rmsR; int inl;
-                if (SolveBatch(samples, 10, out w, out m, out rmsP, out rmsR, out inl))
+                for (double ms = lo; ms <= hi + 0.01; ms += step)
                 {
-                    double score = rmsP + 0.005 * rmsR;
-                    if (score < bestScore) { bestScore = score; bestLatency = dt; bestW = w; bestM = m; }
+                    var c = CalSolver.Solve(new[] { Section(ms, 300) }, prior, sol, sol == null ? 20 : 8);
+                    if (c == null || c.Inliers < 0.5 * c.Count) continue;
+                    double score = c.RmsPosMm + 8 * c.RmsRotDeg + 20.0 * (1 - c.Inliers / (double)c.Count);
+                    if (score < bestScore) { bestScore = score; best = ms; sol = c; }
                 }
+                if (sol == null) return false;
+                lo = best - step; hi = best + step; step /= 5;
             }
-            if (bestScore >= double.MaxValue) return false;
+            var all = Section(best, 1500);
+            var f = CalSolver.Solve(new[] { all }, prior, sol, 25);
+            if (f == null) return false;
+            world = f.World(all);
+            mount = f.Mount;
+            EstimatedLatencyMs = best;
+            TiltX = f.TiltX; TiltZ = f.TiltZ;
+            RmsPosMm = f.RmsPosMm; RmsRotDeg = f.RmsRotDeg; InlierCount = f.Inliers; FeetSigMm = f.FeetSigMm;
 
-            // Fine sweep +-8ms around bestLatency in 2ms steps + full 30-iter polish on the winner
-            for (int k = -4; k <= 4; k++)
+            // Held loosely: in the beginning it sat elsewhere than at the end
+            int n = all.Pairs.Count / 3;
+            var at3 = new Vec3[3]; var r3 = new Quat[3];
+            for (int k = 0; k < 3 && n > 5; k++)
             {
-                double dt = bestLatency + k * 0.002;
-                var samples = BuildAlignedSamples(dt);
-                SE3 w, m; double rmsP, rmsR; int inl;
-                if (SolveBatch(samples, 12, out w, out m, out rmsP, out rmsR, out inl))
-                {
-                    double score = rmsP + 0.005 * rmsR;
-                    if (score < bestScore) { bestScore = score; bestLatency = dt; bestW = w; bestM = m; }
-                }
+                var qs = new List<Quat>(); Vec3 t = Vec3.Zero;
+                for (int i = k * n; i < (k + 1) * n; i++) { SE3 q = all.Pairs[i].Ref.Inverse() * world * all.Pairs[i].Tgt; qs.Add(q.R); t = t + q.T; }
+                r3[k] = LinearMath.MeanQuat(qs, null); at3[k] = t * (1.0 / n);
             }
-
-            var finalSamples = BuildAlignedSamples(bestLatency);
-            double finalRmsP, finalRmsR; int finalInl;
-            if (!SolveBatch(finalSamples, 30, out world, out mount, out finalRmsP, out finalRmsR, out finalInl, bestW, bestM, true))
-                return false;
-
-            EstimatedLatencyMs = bestLatency * 1000.0;
-            RmsPosMm = finalRmsP * 1000.0;
-            RmsRotDeg = finalRmsR;
-            InlierCount = finalInl;
-            return finalRmsP < 0.045 && finalRmsR < 3.5;
-        }
-
-        static bool SolveBatch(
-            List<CalSample> samples, int lmIters,
-            out SE3 outW, out SE3 outM, out double rmsPos, out double rmsRotDeg, out int inliers,
-            SE3 warmW = default(SE3), SE3 warmM = default(SE3), bool useWarm = false)
-        {
-            outW = SE3.Identity; outM = SE3.Identity; rmsPos = 999; rmsRotDeg = 999; inliers = 0;
-            int n = samples.Count;
-            if (n < 20) return false;
-
-            SE3 curW, curM;
-            if (useWarm)
-            {
-                curW = warmW; curM = warmM;
-            }
-            else
-            {
-                // Closed-form Horn over well-spaced pairs
-                var srcAxes = new List<Vec3>();
-                var dstAxes = new List<Vec3>();
-                var wts = new List<double>();
-                int stride = Math.Max(1, n / 45);
-                for (int i = 0; i < n; i += stride)
-                {
-                    for (int j = i + stride; j < n; j += stride)
-                    {
-                        Vec3 aRef = (samples[i].RefPose.R.Conjugate() * samples[j].RefPose.R).Log();
-                        Vec3 aTgt = (samples[i].TargetPose.R.Conjugate() * samples[j].TargetPose.R).Log();
-                        double ar = aRef.Norm(), at = aTgt.Norm();
-                        if (ar < 0.14 || at < 0.14 || Math.Abs(ar - at) > 0.15) continue;
-                        srcAxes.Add(aTgt.Normalized());
-                        dstAxes.Add(aRef.Normalized());
-                        wts.Add(Math.Min(ar, at));
-                    }
-                }
-                if (srcAxes.Count < 4) return false;
-                Quat Rm = LinearMath.SolveHornRotation(srcAxes, dstAxes, wts);
-                var rwList = new List<Quat>(n);
-                for (int i = 0; i < n; i++)
-                    rwList.Add(samples[i].RefPose.R * Rm * samples[i].TargetPose.R.Conjugate());
-                Quat Rw = LinearMath.MeanQuat(rwList, null);
-
-                // 6x6 exact linear translation
-                double[,] AtA = new double[6, 6];
-                double[] Atb = new double[6];
-                for (int i = 0; i < n; i++)
-                {
-                    Vec3 rhs = samples[i].RefPose.T - Rw.Rotate(samples[i].TargetPose.T);
-                    Vec3 c0 = samples[i].RefPose.R.Rotate(new Vec3(1, 0, 0));
-                    Vec3 c1 = samples[i].RefPose.R.Rotate(new Vec3(0, 1, 0));
-                    Vec3 c2 = samples[i].RefPose.R.Rotate(new Vec3(0, 0, 1));
-                    double[,] row = { { 1, 0, 0, -c0.X, -c1.X, -c2.X }, { 0, 1, 0, -c0.Y, -c1.Y, -c2.Y }, { 0, 0, 1, -c0.Z, -c1.Z, -c2.Z } };
-                    double[] rv = { rhs.X, rhs.Y, rhs.Z };
-                    for (int k = 0; k < 3; k++)
-                        for (int a = 0; a < 6; a++)
-                        {
-                            Atb[a] += row[k, a] * rv[k];
-                            for (int b = 0; b < 6; b++) AtA[a, b] += row[k, a] * row[k, b];
-                        }
-                }
-                for (int d = 0; d < 6; d++) AtA[d, d] += 1e-6;
-                double[] sol;
-                if (!LinearMath.SolveLinear(AtA, Atb, out sol)) return false;
-                curW = new SE3(Rw, new Vec3(sol[0], sol[1], sol[2]));
-                curM = new SE3(Rm, new Vec3(sol[3], sol[4], sol[5]));
-            }
-
-            // 12-DOF LM with Cauchy IRLS
-            const double deltaP = 0.012, deltaR = 0.022, rotW = 0.35, eps = 1e-6;
-            double lambda = 1e-3;
-            for (int iter = 0; iter < lmIters; iter++)
-            {
-                double[,] H = new double[12, 12];
-                double[] g = new double[12];
-                double cost = BatchCost(samples, curW, curM, deltaP, deltaR, rotW);
-
-                for (int i = 0; i < n; i++)
-                {
-                    double[] r0 = BatchRes(curW, curM, samples[i], rotW);
-                    double pe = Math.Sqrt(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]) / deltaP;
-                    double re = Math.Sqrt(r0[3] * r0[3] + r0[4] * r0[4] + r0[5] * r0[5]) / (rotW * deltaR);
-                    double wp = 1.0 / (1.0 + pe * pe), wr = 1.0 / (1.0 + re * re);
-                    double[] w6 = { wp, wp, wp, wr, wr, wr };
-
-                    double[,] J = new double[6, 12];
-                    for (int p = 0; p < 12; p++)
-                    {
-                        double[] d = new double[12]; d[p] = eps;
-                        SE3 pw, pm; BatchStep(curW, curM, d, out pw, out pm);
-                        double[] rp = BatchRes(pw, pm, samples[i], rotW);
-                        for (int k = 0; k < 6; k++) J[k, p] = (rp[k] - r0[k]) / eps;
-                    }
-                    for (int a = 0; a < 12; a++)
-                    {
-                        double ga = 0;
-                        for (int k = 0; k < 6; k++) ga += w6[k] * J[k, a] * r0[k];
-                        g[a] -= ga;
-                        for (int b = a; b < 12; b++)
-                        {
-                            double hab = 0;
-                            for (int k = 0; k < 6; k++) hab += w6[k] * J[k, a] * J[k, b];
-                            H[a, b] += hab;
-                        }
-                    }
-                }
-                for (int a = 0; a < 12; a++)
-                {
-                    for (int b = 0; b < a; b++) H[a, b] = H[b, a];
-                    H[a, a] += lambda * (H[a, a] + 1e-4);
-                }
-                double[] dx;
-                if (!LinearMath.SolveLinear(H, g, out dx)) { lambda *= 10.0; continue; }
-                SE3 nw, nm; BatchStep(curW, curM, dx, out nw, out nm);
-                if (BatchCost(samples, nw, nm, deltaP, deltaR, rotW) < cost)
-                {
-                    curW = nw; curM = nm;
-                    lambda = Math.Max(1e-6, lambda * 0.35);
-                    double sn = 0; for (int k = 0; k < 12; k++) sn += dx[k] * dx[k];
-                    if (sn < 1e-11) break;
-                }
-                else lambda = Math.Min(1e4, lambda * 5.0);
-            }
-
-            double sumP2 = 0, sumR2 = 0;
-            for (int i = 0; i < n; i++)
-            {
-                double[] r = BatchRes(curW, curM, samples[i], rotW);
-                double p2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
-                double rRad = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / rotW;
-                if (Math.Sqrt(p2) <= deltaP * 4.0 && rRad <= deltaR * 4.0)
-                {
-                    sumP2 += p2; sumR2 += rRad * rRad; inliers++;
-                }
-            }
-            outW = curW; outM = curM;
-            if (inliers < Math.Max(15, (int)(n * 0.55))) return false;
-            rmsPos = Math.Sqrt(sumP2 / inliers);
-            rmsRotDeg = Math.Sqrt(sumR2 / inliers) * (180.0 / Math.PI);
-            return true;
-        }
-
-        static double[] BatchRes(SE3 w, SE3 m, CalSample s, double rotW)
-        {
-            Vec3 dp = (w.R.Rotate(s.TargetPose.T) + w.T) - (s.RefPose.R.Rotate(m.T) + s.RefPose.T);
-            Vec3 dr = ((s.RefPose.R * m.R).Conjugate() * (w.R * s.TargetPose.R)).Log() * rotW;
-            return new[] { dp.X, dp.Y, dp.Z, dr.X, dr.Y, dr.Z };
-        }
-
-        static double BatchCost(List<CalSample> samples, SE3 w, SE3 m, double dp, double dr, double rotW)
-        {
-            double c = 0;
-            for (int i = 0; i < samples.Count; i++)
-            {
-                double[] r = BatchRes(w, m, samples[i], rotW);
-                double pe = Math.Sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) / dp;
-                double re = Math.Sqrt(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]) / (rotW * dr);
-                c += 0.5 * dp * dp * Math.Log(1.0 + pe * pe) + 0.5 * (dr * rotW) * (dr * rotW) * Math.Log(1.0 + re * re);
-            }
-            return c;
-        }
-
-        static void BatchStep(SE3 w, SE3 m, double[] dx, out SE3 pw, out SE3 pm)
-        {
-            pw = new SE3(Quat.Exp(new Vec3(dx[0], dx[1], dx[2])) * w.R, w.T + new Vec3(dx[3], dx[4], dx[5]));
-            pm = new SE3(Quat.Exp(new Vec3(dx[6], dx[7], dx[8])) * m.R, m.T + new Vec3(dx[9], dx[10], dx[11]));
+            Slipped = n > 5 && (Math.Max((at3[0] - at3[1]).Norm(), Math.Max((at3[1] - at3[2]).Norm(), (at3[0] - at3[2]).Norm())) > 0.015 ||
+                Math.Max(Quat.AngleDeg(r3[0], r3[1]), Math.Max(Quat.AngleDeg(r3[1], r3[2]), Quat.AngleDeg(r3[0], r3[2]))) > 4);
+            return RmsPosMm < 25 && RmsRotDeg < 3 && f.Inliers > 0.6 * f.Count && f.FeetSigMm < 20 && !(Slipped && RmsPosMm > 8);
         }
     }
-
     // Thread-safe binary-exact Named Pipe client for OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)
     public class SpaceCalIpcClient : IDisposable
     {
@@ -1535,6 +1201,20 @@ namespace UtkVrOverlay
         public void Dispose() { Disconnect(); }
     }
 
+    // Where settings, the calibration and the state of the pose relay are kept. UTK_HUB_DATA: another place, for tests.
+    public static class HubData
+    {
+        public static string Dir
+        {
+            get
+            {
+                string d = Environment.GetEnvironmentVariable("UTK_HUB_DATA");
+                return !string.IsNullOrEmpty(d) ? d
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UTK Hub");
+            }
+        }
+    }
+
     public static class SpaceCalProfileStore
     {
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
@@ -1542,9 +1222,8 @@ namespace UtkVrOverlay
         {
             get
             {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UTK Hub");
-                Directory.CreateDirectory(dir);
-                return Path.Combine(dir, "space_cal_profile.json");
+                Directory.CreateDirectory(HubData.Dir);
+                return Path.Combine(HubData.Dir, "space_cal_profile.json");
             }
         }
 

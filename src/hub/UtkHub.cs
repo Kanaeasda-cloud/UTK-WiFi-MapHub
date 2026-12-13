@@ -1973,7 +1973,7 @@ namespace UtkHub
             try
             {
                 var dev = Api.Get("/api/devices", 800);
-                if (dev != null && Api.Int(dev, "apiVersion", 0) >= 3) return;
+                if (dev != null && Api.Int(dev, "apiVersion", 0) >= 4) return;
                 // Stale older hub_server.py is occupying 19010 -> ask it to shut down & kill any lingering hub_server.py
                 try { Api.Post("/api/shutdown", null, 500); } catch { }
                 try
@@ -2046,6 +2046,8 @@ namespace UtkHub
             var svcJob = dev.TryGetValue("serviceJob", out svcJobVal) ? svcJobVal as Dictionary<string, object> : null;
             serviceBusy = Api.Bool(svcJob, "busy");
             if (mb != null) roomActive = Api.Bool(mb, "active");
+            object outVal;
+            calPanel.SetOutput(dev.TryGetValue("poseOutput", out outVal) ? outVal as Dictionary<string, object> : null, service, serviceBusy);
             svcDot.BackColor = !service ? Theme.Bad : mapDistributionReady ? Theme.Ok : Theme.Warn;
             string nextSvcText = serviceBusy ? "服务切换中…"
                 : !service ? "服务未运行"

@@ -65,6 +65,11 @@ namespace UtkHub
         readonly ComboBox trackerCombo = new ComboBox();
         readonly FluentToggleSwitch chkAuto = new FluentToggleSwitch(), chkVoice = new FluentToggleSwitch();
         readonly List<string> comboSerials = new List<string>();
+        // How the calibration gets to the trackers (hub_server.py, PoseOutput)
+        readonly Label outText = new Label();
+        readonly FluentToggleSwitch chkDriver = new FluentToggleSwitch();
+        readonly FluentButton btnSwitch;
+        Dictionary<string, object> output; bool service, serviceBusy; string outProblem = "";
         Dictionary<string, object> state;
         string target = "right", problem = ""; bool targetChosen;
         volatile bool busy, closing;
@@ -76,9 +81,9 @@ namespace UtkHub
             AutoScroll = true;
             Theme.ApplyDarkControlTheme(this);
             var stack = new TableLayoutPanel { Location = Point.Empty, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 1, RowCount = 3, BackColor = Theme.Panel, Margin = Padding.Empty, Padding = new Padding(0, 4, 2, 4) };
+                ColumnCount = 1, RowCount = 4, BackColor = Theme.Panel, Margin = Padding.Empty, Padding = new Padding(0, 4, 2, 4) };
             stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            for (int i = 0; i < 3; i++) stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            for (int i = 0; i < 4; i++) stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             // What to do now
             var now = Card(4);
@@ -137,6 +142,20 @@ namespace UtkHub
             more.Controls.AddRange(new Control[] { lbl, trackerCombo, btnApply, btnClear });
             once.Controls.Add(more, 0, 4);
 
+            // Built in or SpaceCalibrator
+            var way = Card(2);
+            outText.Font = Theme.Small; outText.AutoSize = true; outText.Margin = new Padding(0, 0, 0, 4);
+            way.Controls.Add(outText, 0, 0);
+            var wayRow = Flow();
+            chkDriver.Text = "改用 SpaceCalibrator 驱动（备用）"; chkDriver.AutoSize = true; chkDriver.ForeColor = Theme.Text; chkDriver.Font = Theme.Small;
+            chkDriver.Margin = new Padding(0, 4, 20, 0);
+            chkDriver.Click += delegate { SwitchOutput(chkDriver.Checked ? "driver" : "relay"); };
+            btnSwitch = SmallBtn("重启服务并切换"); btnSwitch.Visible = false;
+            btnSwitch.Click += delegate { SwitchOutput(Api.Str(output, "mode")); };
+            wayRow.Controls.AddRange(new Control[] { chkDriver, btnSwitch });
+            way.Controls.Add(wayRow, 0, 1);
+            stack.Controls.Add(way, 0, 3);
+
             stack.Controls.Add(now, 0, 0); stack.Controls.Add(cont, 0, 1); stack.Controls.Add(once, 0, 2);
             Controls.Add(stack);
             Resize += delegate { int w = Math.Max(200, ClientSize.Width); stack.MinimumSize = new Size(w, 0); stack.MaximumSize = new Size(w, 0); };
@@ -145,6 +164,55 @@ namespace UtkHub
         }
 
         public void Start() { new Thread(PollLoop) { IsBackground = true }.Start(); }
+
+        public void SetOutput(Dictionary<string, object> o, bool serviceRuns, bool changing)
+        {
+            output = o; service = serviceRuns; serviceBusy = changing;
+            ShowOutput();
+        }
+
+        void ShowOutput()
+        {
+            bool driver = Api.Str(output, "mode") == "driver", active = Api.Bool(output, "active"), pending = Api.Bool(output, "pending");
+            string problem = outProblem.Length > 0 ? outProblem : Api.Str(output, "problem"), text;
+            Color color = Theme.Dim;
+            if (output == null) text = "校准方式：正在读取…";
+            else if (serviceBusy) text = "WiFi 服务正在重启，追踪器稍后会重新连上…";
+            else if (!service) text = driver ? "校准方式：SpaceCalibrator 驱动（需要安装它）" : "校准方式：内置（启动 WiFi 服务后生效，不需要 SpaceCalibrator）";
+            else if (pending && !driver) { text = "校准方式：还是 SpaceCalibrator 驱动，重启 WiFi 服务后改用内置校准"; color = Theme.Warn; }
+            else if (pending) { text = "校准方式：还是内置，重启 WiFi 服务后改用 SpaceCalibrator 驱动"; color = Theme.Warn; }
+            else text = active ? "校准方式：内置，不需要 SpaceCalibrator" : "校准方式：SpaceCalibrator 驱动（需要安装它）";
+            if (!serviceBusy && problem.Length > 0) { text = problem + (outProblem.Length == 0 ? "，暂时用 SpaceCalibrator 驱动" : ""); color = Theme.Warn; }
+            Set(outText, text);
+            outText.ForeColor = color;
+            bool may = output != null && !serviceBusy && !Api.Bool(state, "active");
+            if (chkDriver.Enabled != may) chkDriver.Enabled = may;
+            if (!serviceBusy && chkDriver.Checked != driver) chkDriver.Checked = driver;
+            bool show = pending && service && !serviceBusy;
+            if (btnSwitch.Visible != show) btnSwitch.Visible = show;
+            if (btnSwitch.Enabled != may) btnSwitch.Enabled = may;
+        }
+
+        void SwitchOutput(string mode)
+        {
+            outProblem = "";
+            if (service && MessageBox.Show(FindForm(), "WiFi 服务会重启一次，追踪器会断开几秒再连上。切换后如果位置不对，请重新校准一次。", "切换校准方式",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) { ShowOutput(); return; }
+            if (service) serviceBusy = true;
+            if (output != null) output["mode"] = mode;
+            ShowOutput();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = "";
+                try
+                {
+                    var r = Api.Post("/api/pose-output", new Dictionary<string, object> { { "mode", mode } });
+                    if (!Api.Bool(r, "ok")) error = Api.Str(r, "error");
+                }
+                catch (Exception ex) { error = ex.Message; }
+                try { BeginInvoke((Action)delegate { outProblem = error; }); } catch { }
+            });
+        }
 
         static FluentCardTable Card(int rows)
         {
@@ -297,7 +365,7 @@ namespace UtkHub
                 if (active && Api.Str(s, "tracker").Length > 0) f.Add("使用 " + Api.Str(s, "tracker"));
                 if (running && Api.Int(s, "jumps", 0) > 0) f.Add("已自动对齐 " + Api.Int(s, "jumps", 0) + " 次");
             }
-            else f.Add(steamVr ? "点开始后会自动启动校准后台" : "校准需要 SteamVR 和 SpaceCalibrator 驱动");
+            else f.Add(steamVr ? "点开始后会自动启动校准后台" : "校准时 SteamVR 要开着");
             Set(facts, string.Join("　·　", f.ToArray()));
 
             Color stop = Color.FromArgb(88, 56, 24);
@@ -336,6 +404,7 @@ namespace UtkHub
                 trackerCombo.SelectedIndex = serials.IndexOf(keep) + 1;
             }
             trackerCombo.Enabled = !active && !busy;
+            ShowOutput();
         }
 
         bool steamVrOr(bool there) { return there || steamVr; }

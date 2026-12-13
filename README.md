@@ -19,16 +19,17 @@
    - 电脑端自动合并同源地图的新增关键帧、地图点、金字塔图像（`kf_<id>.db`）与 BoW 倒排索引（`general.db`），控制容量上限并生成全新 64 位 `uuid_`，让所有 UTK 识别为新版地图。
 3. **电脑直连 Wi-Fi 并发灌图（最多 10 台同时灌入）** — [`src/maptools/pc_map_server.py`](src/maptools/pc_map_server.py)
    - 电脑作为独立 `8053/8054` 服务端，直接把本地备份或融合后的明文 SQLite 地图按原生协议推送给单台或最多 10 台 UTK（无需第二台源设备在线，无需 USB）。
-4. **SteamVR Dashboard Overlay + 极致优化持续校准（VR 内直接操作，随 SteamVR 自启）** — [`src/overlay/UtkVrOverlay.cs`](src/overlay/UtkVrOverlay.cs) + [`src/overlay/SpaceCalEngine.cs`](src/overlay/SpaceCalEngine.cs)
-   - **SteamVR 底部小图标 + 自启动**：注册 `.vrmanifest` 并开启 `SetApplicationAutoLaunch`，随 SteamVR 自动启停；戴着头显按菜单键直接点底部图标操作，含「持续校准」「无线图枢」「房间扫描」三个 VR 内标签页。
-   - **高精度持续校准引擎**：采用 **Horn 4×4 闭式旋转初解 + 6×6 线性平移初解 + 12 自由度 Levenberg-Marquardt 非线性优化 + Cauchy 鲁棒 IRLS 抗离群 + 速度门限去无线延迟 + 64 视角多样性池 + 双速自适应 SLERP 平滑 + 丢追瞬时冻结**；通过原生命名管道（`\\.\pipe\OpenVRSpaceCalibratorDriver`）直接下发至 `OpenVR-SpaceCalibrator` 驱动。
-   - **一键持续校准**：自动识别固定在头显上的 UTK 并记住佩戴位置，头显回中后自动修正，UTK 挪位后自动重新学习。
-   - **一次校准**：目标可选左手柄、右手柄或头显。
-   - **算法自测精度**（64 样本 + 15% 严重 25 cm / 15° 离群点）：世界平移误差 **1.24 mm**、旋转误差 **0.046°**、头显安装偏移误差 **0.07 mm**，单次求解 **< 0.8 ms**。
+4. **空间校准：内置，不需要 SpaceCalibrator** — [`src/overlay/SpaceCalSolver.cs`](src/overlay/SpaceCalSolver.cs) + [`src/overlay/SpaceCalEngine.cs`](src/overlay/SpaceCalEngine.cs) + [`src/overlay/PoseRelay.cs`](src/overlay/PoseRelay.cs)
+   - **持续校准**：在头显上固定一台 UTK，点一下开始。自动识别是哪台，记住佩戴位置；头显回中、UTK 被碰歪或重新绑过之后自动修正。
+   - **一次校准**：把 UTK 贴紧左手柄、右手柄或头显一起动几秒，完成后取下即可。
+   - **在哪里操作**：桌面程序的「空间校准」页，或 SteamVR 仪表盘底部的图标（[`src/overlay/UtkVrOverlay.cs`](src/overlay/UtkVrOverlay.cs)，可随 SteamVR 自启），两边是同一个状态，有中文语音提示。
+   - **位置转发**：`UtkPoseRelay.exe` 在桥接服务和 SteamVR 驱动之间把校准加到每个 UTK 的位置上（本机 UDP，约 0.06 ms）。它不可用时自动退回直连，也可以在「空间校准」页切换到 SpaceCalibrator 驱动作为备用。
+   - **算法**：以重力约束两个空间的倾斜；单独测量 UTK 相对头显的延迟；佩戴位置（长期不变）与空间偏移（会漂移、会回中）分开估计；按运动速度给样本加权；给出自身误差的估计，够准才结束。
+   - ⚠️ **测试情况（v1.3.2）**：v1.3.1 的一次校准（画 8）已在真实 SteamVR 里试过；**v1.3.2 的位置转发和新算法、以及持续校准，目前只通过了模拟测试，还没有实机验证**。
 5. **简洁易懂的 Windows 桌面原生控制面板（UTK Hub）** — [`src/hub/UtkHub.cs`](src/hub/UtkHub.cs) + [`src/hub/hub_server.py`](src/hub/hub_server.py)
    - 左侧实时显示在线设备、追踪状态、电量、**轻晃图标摇晃高亮定位**、单台闪灯/关机。
    - 右侧 3 个清爽标签页：
-     - **空间校准（默认页）**：在桌面上操作与 VR 内相同的持续校准和一次校准（[`src/hub/SpaceCalPanel.cs`](src/hub/SpaceCalPanel.cs)），需要 SteamVR 和 OpenVR-SpaceCalibrator 驱动。
+     - **空间校准（默认页）**：在桌面上操作与 VR 内相同的持续校准和一次校准（[`src/hub/SpaceCalPanel.cs`](src/hub/SpaceCalPanel.cs)），校准时 SteamVR 要开着。
      - **地图管理与融合**：一键拉取 → 融合 → 并发灌回（融合默认勾选并保留明确「关闭融合」按钮、未全就绪防呆拦截）、电脑地图库随时 Wi-Fi 灌图/备份、实时日志。
      - **重新扫描房间（次要页）**：换新房间时使用的 8 区语音引导建图（[`src/maptools/mapbuild_live.py`](src/maptools/mapbuild_live.py)）与点对点互传（[`src/maptools/mapsync.py`](src/maptools/mapsync.py)）。
 
@@ -45,7 +46,8 @@
    ├── pc_map_puller.py  : 并发拉取各台最新地图 (general.db / map_<id>.db / kf_<id>.db)
    ├── pc_map_merger.py  : 同源地图融合 + 置信度筛选 + 生成新 UUID
    ├── pc_map_server.py  : 独立 8053/8054 服务端，并发灌回全部在线 UTK (最多 10 台)
-   └── 桥接 API (127.0.0.1:19006) ──> 上游 Wi-Fi 桥接服务 (9005 控制/姿态) ──> SteamVR
+   └── 桥接 API (127.0.0.1:19006) ──> 上游 Wi-Fi 桥接服务 (9005 控制/姿态)
+                                              └──> UtkPoseRelay.exe (加上空间校准) ──> SteamVR 驱动
 ```
 
 更深入的协议逆向与融合设计见：
@@ -61,7 +63,8 @@
 1. **Windows 10/11** + **Python 3.10+**（测试环境：Python 3.14，仅使用标准库，零第三方 pip 依赖）。
 2. **Wi-Fi 桥接服务与 OpenVR 驱动**：请前往 [`citrand/Vive_Ultimate_tracker_Wifi_Solution`](https://github.com/citrand/Vive_Ultimate_tracker_Wifi_Solution) 自行下载安装，并将环境变量 `UTK_BRIDGE_DIR` 指向该目录（或将其放在本仓库根目录的 `bridge/` 下）。
    - 若使用 Wi-Fi 建图 / Wi-Fi 灌图触发功能，桥接服务需开启 `--debug-log --full-payload-hex --no-realtime`，并提供单台控制命令下发接口（`POST /trackers/<ip>/raw`，放行 `FW1/FW2/WI<ip>/ATM11/ATM20/ATM21/pMS_*/ALE/AHT`）。
-3. **Android Platform Tools (`adb`)**（可选）：仅在首次通过 USB 将 UTK 切到 Wi-Fi-only 模式时需要。
+3. **OpenVR-SpaceCalibrator**（可选）：内置校准不需要它。只有选择备用方式，或 UTK 用接收器连接时才需要它的驱动。使用内置校准时请不要同时打开 SpaceCalibrator，否则两边的校准会叠加。
+4. **Android Platform Tools (`adb`)**（可选）：仅在首次通过 USB 将 UTK 切到 Wi-Fi-only 模式时需要。
 
 ### 编译并启动 UTK Hub
 无需安装 Visual Studio，直接用 Windows 自带的 `.NET Framework 4 csc.exe` 编译：
@@ -74,9 +77,10 @@ run.bat
 ### 编译并注册 SteamVR Dashboard Overlay（底部小图标 + 自启动）
 ```bat
 cd src\overlay
-build_overlay.bat
-UtkVrOverlay.exe --selftest    :: 运行高精度持续校准算法自测
+build_overlay.bat              :: 生成 UtkVrOverlay.exe 和 UtkPoseRelay.exe
+UtkVrOverlay.exe --selftest    :: 校准算法自测
 test_calibration.bat           :: 用模拟数据测试完整校准流程（不需要 SteamVR）
+test_relay.bat                 :: 测试位置转发程序 UtkPoseRelay.exe（不需要 SteamVR 和追踪器）
 register_steamvr.bat           :: 注册到 SteamVR 仪表盘并开启随 SteamVR 自启动
 ```
 
@@ -108,14 +112,14 @@ python src\maptools\pc_map_server.py --listen 192.168.0.123 --receiver 192.168.0
 
 | 项目 | 作者 / 仓库 | 在本方案中的作用 | 许可与处理方式 |
 |---|---|---|---|
-| **Vive_Ultimate_tracker_Wifi_Solution**（现行维护版） | [citrand/Vive_Ultimate_tracker_Wifi_Solution](https://github.com/citrand/Vive_Ultimate_tracker_Wifi_Solution) | 提供 Wi-Fi-only 模式配置方法、PC 端 9005 姿态/心跳桥接服务、SteamVR OpenVR 驱动（突破 5 台上限至 16 台）与本地 HTTP API | 源码可见、仅限个人非商业使用（**非开源许可**）。**本仓库不包含其代码或二进制文件**，请用户从上游仓库自行获取 |
+| **Vive_Ultimate_tracker_Wifi_Solution**（现行维护版） | [citrand/Vive_Ultimate_tracker_Wifi_Solution](https://github.com/citrand/Vive_Ultimate_tracker_Wifi_Solution) | 提供 Wi-Fi-only 模式配置方法、PC 端 9005 姿态/心跳桥接服务、SteamVR OpenVR 驱动（突破 5 台上限至 16 台）与本地 HTTP API | 源码可见、仅限个人非商业使用（**非开源许可**）。**本仓库不包含其代码或二进制文件**，请用户从上游仓库自行获取；位置转发只是按其本机 UDP 数据格式独立实现 |
 | **Vive_Ultimate_tracker_Wifi_Solution**（原始版） | [zihaodream/Vive_Ultimate_tracker_Wifi_Solution](https://github.com/zihaodream/Vive_Ultimate_tracker_Wifi_Solution) | 原始 Wi-Fi-only 桥接方案与固件隐藏属性发掘的开创者 | 同上，**本仓库不包含其代码** |
 | **OpenUT** | [Rytaryu/OpenUT](https://github.com/Rytaryu/OpenUT) | 参考其抓包与协议文档（`m2-dongle-protocol.md`、`findings-2026-12-05-hub-setup.md`）中的 8 区建图命令序列（`ATM20`、`pMS_SC/ILA/IHA/ES`、`ALE`）与 `MS<id>,<status>` 状态码定义 | MIT License；仅参考协议事实，本项目代码均为独立重写 |
 | **vive-ultimate-linux** | [uzugu/vive-ultimate-linux](https://github.com/uzugu/vive-ultimate-linux) | 参考其对 VIVE Hub 地图导出（`UTLogRetriever.exe -getmap`）、SQLite 地图三文件结构及文件传输帧魔数（`0xB9D7`、消息类型 11–15 / 21–24、CRC-32）的静态分析笔记 | 仅参考分析笔记；本项目的 8053/8054 完整抓包解码（128B 帧头、`hdr[108]^hdr[109]` 单字节 XOR、8054 ASCII 递增文件编号、`P82:1:<uuid_>`、8054 保活）与代码均为独立实现 |
 | **vive_ultimate_tracker_re** | [shinyquagsire23/vive_ultimate_tracker_re](https://github.com/shinyquagsire23/vive_ultimate_tracker_re) | 早期 UTK/接收器 HID & RF 握手命令（`ATM`、`ATS`、`Wc`、`WH`/`WE` 等）逆向参考 | 仅参考协议文档 |
 | **pyvut** | [nijkah/pyvut](https://github.com/nijkah/pyvut) | 无头显 6DoF 姿态解包与追踪模式编号参考 | 仅参考协议文档 |
 | **OpenVR SDK** | [ValveSoftware/openvr](https://github.com/ValveSoftware/openvr) | `src/overlay/openvr_api.cs` 官方 C# 接口绑定（Dashboard Overlay、Applications 自启清单、TrackedDevice 位姿读取） | BSD-3-Clause License |
-| **OpenVR-SpaceCalibrator** | [pushrax/OpenVR-SpaceCalibrator](https://github.com/pushrax/OpenVR-SpaceCalibrator) / [hyblocker/OpenVR-SpaceCalibrator](https://github.com/hyblocker/OpenVR-SpaceCalibrator) | SteamVR 坐标系变换驱动（`01spacecalibrator`）与命名管道 IPC 协议（`\\.\pipe\OpenVRSpaceCalibratorDriver`）参考 | MIT License；驱动本体请从 Steam / 上游仓库安装 |
+| **OpenVR-SpaceCalibrator** | [pushrax/OpenVR-SpaceCalibrator](https://github.com/pushrax/OpenVR-SpaceCalibrator) / [hyblocker/OpenVR-SpaceCalibrator](https://github.com/hyblocker/OpenVR-SpaceCalibrator) | 备用校准方式所用的 SteamVR 坐标系变换驱动（`01spacecalibrator`）与命名管道 IPC 协议（`\\.\pipe\OpenVRSpaceCalibratorDriver`）参考 | MIT License；驱动本体请从 Steam / 上游仓库安装 |
 
 ---
 

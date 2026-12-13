@@ -236,19 +236,27 @@ namespace UtkVrOverlay
         string lastHoverBtnId = "";
         bool dirty = true;
 
+        [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+        [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool SetDllDirectory(string lpPathName);
 
         static void PrepareOpenVrDllPath()
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string[] candidates =
+            var candidates = new List<string>
             {
                 baseDir,
                 Path.Combine(baseDir, "..", "..", "05-Bridge-Driver", "external", "openvr", "bin", "win64"),
-                @"C:\Program Files (x86)\Steam\steamapps\common\01spacecalibrator",
-                @"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64",
             };
+            try     // where this PC's SteamVR is
+            {
+                var paths = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "openvr", "openvrpaths.vrpath"), Encoding.UTF8));
+                foreach (object runtime in (ArrayList)paths["runtime"]) candidates.Add(Path.Combine(runtime.ToString(), "bin", "win64"));
+            }
+            catch { }
+            candidates.Add(@"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64");
             foreach (string dir in candidates)
             {
                 try
@@ -396,82 +404,55 @@ namespace UtkVrOverlay
 
         public static int RunSelfTest()
         {
-            Console.WriteLine("=== UTK Continuous Space Calibration Algorithm Self-Test ===");
+            Console.WriteLine("=== Calibration self-test: 15% of the tracker's poses are off by up to 25 cm / 12 degrees ===");
             var rng = new Random(20261209);
-            SE3 trueWorld = new SE3(Quat.Exp(new Vec3(0.08, 1.25, -0.05)), new Vec3(0.42, -0.18, 0.77));
+            SE3 trueWorld = new SE3(Quat.Exp(new Vec3(0, 1.25, 0)) * Quat.Exp(new Vec3(0.004, 0, -0.003)), new Vec3(0.42, -0.18, 0.77));
             SE3 trueMount = new SE3(Quat.Exp(new Vec3(0.35, -0.62, 0.21)), new Vec3(0.02, 0.09, -0.06));
-            SE3 trueWorldInv = trueWorld.Inverse();
+            SE3 back = trueWorld.Inverse();
+            Func<double, SE3> head = t => new SE3(
+                Quat.Exp(new Vec3(0.45 * Math.Sin(t * 0.9), 1.3 * Math.Sin(t * 0.65), 0.30 * Math.Cos(t * 1.1))),
+                new Vec3(0.55 * Math.Cos(t * 0.7), 1.45 + 0.18 * Math.Sin(t * 0.95), 0.45 * Math.Sin(t * 0.55)));
+            Func<double, bool, SE3> seen = (t, wild) =>
+            {
+                double p = wild ? 0.25 : 0.0015, r = wild ? 0.20 : 0.002;
+                Func<double, Vec3> any = s => new Vec3(rng.NextDouble() - 0.5, rng.NextDouble() - 0.5, rng.NextDouble() - 0.5) * (2 * s);
+                SE3 u = back * head(t) * trueMount;
+                return new SE3(Quat.Exp(any(r)) * u.R, u.T + any(p));
+            };
+            // where the feet would be
+            Vec3 feet = new Vec3(0.15, 0.05, 0.1);
+            Func<SE3, double> errorMm = w => { SE3 d = w * back; return (d.R.Rotate(feet) + d.T - feet).Norm() * 1000; };
 
+            const double contLag = 0.045, onceLag = 0.035;
             var engine = new ContinuousCalEngine();
             var sw = Stopwatch.StartNew();
-            int outliers = 0;
-            const double contLag = 0.025; // 25 ms Wi-Fi latency
-            for (int i = 0; i < 320; i++)
+            double locked = -1;
+            for (int i = 0; i < 1500; i++)
             {
-                double t = i * 0.05; // 20 Hz head movement
-                Func<double, SE3> hmdAt = (tt) => new SE3(
-                    Quat.Exp(new Vec3(0.45 * Math.Sin(tt * 0.9), 1.3 * Math.Sin(tt * 0.65), 0.30 * Math.Cos(tt * 1.1))),
-                    new Vec3(0.55 * Math.Cos(tt * 0.7), 1.45 + 0.18 * Math.Sin(tt * 0.95), 0.45 * Math.Sin(tt * 0.55))
-                );
-                SE3 refPose = hmdAt(t);
-                SE3 tgtPose = trueWorldInv * hmdAt(t - contLag) * trueMount;
-
-                // Add realistic 1.5 mm / 0.15 deg Gaussian-like noise, plus 15% severe 25 cm / 15 deg outliers
-                bool isOutlier = (i % 7 == 3);
-                double posSigma = isOutlier ? 0.25 : 0.0015;
-                double rotSigma = isOutlier ? 0.25 : 0.0025;
-                if (isOutlier) outliers++;
-                Vec3 dp = new Vec3((rng.NextDouble() - 0.5) * 2 * posSigma, (rng.NextDouble() - 0.5) * 2 * posSigma, (rng.NextDouble() - 0.5) * 2 * posSigma);
-                Vec3 dr = new Vec3((rng.NextDouble() - 0.5) * 2 * rotSigma, (rng.NextDouble() - 0.5) * 2 * rotSigma, (rng.NextDouble() - 0.5) * 2 * rotSigma);
-                SE3 noisyTgt = new SE3(Quat.Exp(dr) * tgtPose.R, tgtPose.T + dp);
-                engine.Feed(refPose, noisyTgt, t, i == 319);
+                double t = i / 60.0;
+                if (engine.Feed(head(t), seen(t - contLag, i % 7 == 3), t, false) && locked < 0) locked = t;
             }
-            sw.Stop();
-            double errPosMm = (engine.WorldTransform.T - trueWorld.T).Norm() * 1000.0;
-            double errRotDeg = Quat.AngleDeg(engine.WorldTransform.R, trueWorld.R);
-            double errMountMm = (engine.MountTransform.T - trueMount.T).Norm() * 1000.0;
-            Console.WriteLine("Samples: " + engine.SampleCount + " / " + ContinuousCalEngine.MaxSamples + " (inliers=" + engine.InlierCount + ", with " + outliers + " severe 25cm outliers, est lag=" + engine.EstimatedLatencyMs.ToString("F1") + "ms)");
-            Console.WriteLine("World Pos Error : " + errPosMm.ToString("F2") + " mm");
-            Console.WriteLine("World Rot Error : " + errRotDeg.ToString("F3") + " deg");
-            Console.WriteLine("Mount Pos Error : " + errMountMm.ToString("F2") + " mm");
-            Console.WriteLine("Solver RMS      : " + engine.RmsPosMm.ToString("F2") + " mm / " + engine.RmsRotDeg.ToString("F3") + " deg");
-            Console.WriteLine("Total Wall Time : " + sw.ElapsedMilliseconds + " ms");
-            bool ok = engine.HasValidSolution && errPosMm < 5.0 && errRotDeg < 0.35;
+            double e1 = errorMm(engine.WorldTransform);
+            Console.WriteLine("Continuous: began after " + locked.ToString("F1") + " s, error at the feet " + e1.ToString("F1") + " mm, delay " +
+                engine.EstimatedLatencyMs.ToString("F0") + " ms (true " + contLag * 1000 + "), " + sw.ElapsedMilliseconds + " ms for 25 s");
+            bool ok = engine.HasValidSolution && e1 < 6.0 && Math.Abs(engine.EstimatedLatencyMs - contLag * 1000) < 8 && engine.JumpCount == 0;
             Console.WriteLine("SELF_TEST (Continuous): " + (ok ? "PASS" : "FAIL"));
 
-            // Test 2: BatchHandCalibrator with 250 samples + 35 ms Wi-Fi latency + 15% 25 cm outliers
             var batch = new BatchHandCalibrator(250);
-            var sw2 = Stopwatch.StartNew();
-            const double trueLatency = 0.035; // 35 ms UTK Wi-Fi lag
-            for (int f = 0; f < 600; f++)
+            batch.Start(250);
+            double took = -1;
+            for (int f = 0; f < 3600 && took < 0; f++)
             {
-                double t = f * (1.0 / 60.0);
-                Func<double, SE3> refAt = (tt) => new SE3(
-                    Quat.Exp(new Vec3(0.55 * Math.Sin(tt * 1.4), 1.25 * Math.Sin(tt * 0.9), 0.35 * Math.Cos(tt * 1.7))),
-                    new Vec3(0.35 * Math.Cos(tt * 1.1), 1.2 + 0.22 * Math.Sin(tt * 1.5), 0.30 * Math.Sin(tt * 0.8))
-                );
-                SE3 rNow = refAt(t);
-                // UTK lags controller by 35 ms
-                SE3 tNow = trueWorldInv * refAt(t - trueLatency) * trueMount;
-                bool isOut = (f % 15 == 7);
-                double ps = isOut ? 0.25 : 0.0015, rs = isOut ? 0.20 : 0.002;
-                Vec3 dp = new Vec3((rng.NextDouble() - 0.5) * 2 * ps, (rng.NextDouble() - 0.5) * 2 * ps, (rng.NextDouble() - 0.5) * 2 * ps);
-                Vec3 dr = new Vec3((rng.NextDouble() - 0.5) * 2 * rs, (rng.NextDouble() - 0.5) * 2 * rs, (rng.NextDouble() - 0.5) * 2 * rs);
-                SE3 noisyT = new SE3(Quat.Exp(dr) * tNow.R, tNow.T + dp);
-                if (batch.FeedFrame(rNow, noisyT, t)) break;
+                double t = f / 60.0;
+                if (batch.FeedFrame(head(t * 1.4), seen((t - onceLag) * 1.4, f % 7 == 3), t)) took = t;
             }
+            sw.Restart();
             SE3 bw, bm;
-            bool bSolved = batch.Solve(out bw, out bm);
-            sw2.Stop();
-            double bPosMm = (bw.T - trueWorld.T).Norm() * 1000.0;
-            double bRotDeg = Quat.AngleDeg(bw.R, trueWorld.R);
-            Console.WriteLine("\n=== BatchHandCalibrator Self-Test (250 samples + 35ms Wi-Fi lag + outliers) ===");
-            Console.WriteLine("Collected: " + batch.CollectedCount + " | Inliers: " + batch.InlierCount + " | Est Latency: " + batch.EstimatedLatencyMs.ToString("F1") + " ms");
-            Console.WriteLine("World Pos Error : " + bPosMm.ToString("F2") + " mm");
-            Console.WriteLine("World Rot Error : " + bRotDeg.ToString("F3") + " deg");
-            Console.WriteLine("Solver RMS      : " + batch.RmsPosMm.ToString("F2") + " mm / " + batch.RmsRotDeg.ToString("F3") + " deg");
-            Console.WriteLine("Batch Solve Time: " + sw2.ElapsedMilliseconds + " ms");
-            bool ok2 = bSolved && bPosMm < 3.0 && bRotDeg < 0.25 && Math.Abs(batch.EstimatedLatencyMs - 35.0) < 6.0;
+            bool solved = batch.Solve(out bw, out bm);
+            double e2 = errorMm(bw);
+            Console.WriteLine("One-shot: after " + took.ToString("F1") + " s, error at the feet " + e2.ToString("F1") + " mm, delay " +
+                batch.EstimatedLatencyMs.ToString("F0") + " ms (true " + onceLag * 1000 + "), solved in " + sw.ElapsedMilliseconds + " ms");
+            bool ok2 = solved && e2 < 6.0 && Math.Abs(batch.EstimatedLatencyMs - onceLag * 1000) < 6;
             Console.WriteLine("SELF_TEST (Batch): " + (ok2 ? "PASS" : "FAIL"));
 
             // Test 3: Verify D3D11 persistent GPU texture creation + upload + flush
@@ -594,7 +575,7 @@ namespace UtkVrOverlay
                 new Thread(HubPollLoop) { IsBackground = true }.Start();
 
                 double lastRedraw = 0, lastScan = 0;
-                bool calActive = false;
+                bool calActive = false, fineTimer = false;
 
                 while (running)
                 {
@@ -661,7 +642,9 @@ namespace UtkVrOverlay
                         dirty = false;
                     }
 
-                    Thread.Sleep(calActive ? 8 : 33);
+                    // While calibrating, the moment a pose arrives matters: look often, and let Windows wake us in time
+                    if (calActive != fineTimer) { fineTimer = calActive; if (fineTimer) timeBeginPeriod(1); else timeEndPeriod(1); }
+                    Thread.Sleep(calActive ? 5 : 33);
                 }
                 return 0;
             }
@@ -728,7 +711,7 @@ namespace UtkVrOverlay
                     case "cal_stop": host.Session.Stop(); break;
                     case "cal_auto": host.SetAutoStart(!host.AutoStart); break;
                     case "cal_apply": host.ApplyLast(); break;
-                    case "cal_clear": host.Session.Clear(); break;
+                    case "cal_clear": host.ClearAll(); break;
                     case "cal_tracker":
                         int ti = host.Serials.IndexOf(pickedTracker) + 1;      // automatic, first, second, ..., automatic
                         pickedTracker = ti < host.Serials.Count ? host.Serials[ti] : "";
@@ -891,7 +874,8 @@ namespace UtkVrOverlay
                 DrawMetricBox(g, new Rectangle(958, 428, 280, 120), "已对齐的 UTK", (ses.HasApplied ? host.AppliedCount : 0) + " / " + host.Serials.Count, ses.HasApplied ? Ok : Dim);
                 g.DrawString("使用的 UTK：" + (active && ses.Tracker.Length > 0 ? ses.Tracker : "--"), FNorm, text, 664, 574);
                 if (cont) g.DrawString("自动对齐次数：" + ses.Engine.JumpCount, FNorm, dim, 664, 612);
-                g.DrawString(host.Ipc.Connected ? "SpaceCalibrator 驱动已连接" : "开始校准时会连接 SpaceCalibrator 驱动；如果它的窗口开着，会自动关闭", FSmall, dim, 664, 676);
+                g.DrawString(host.ViaRelay ? "使用内置校准，不需要 SpaceCalibrator" : host.Ipc.Connected ? "SpaceCalibrator 驱动已连接"
+                    : "开始校准时会连接 SpaceCalibrator 驱动；如果它的窗口开着，会自动关闭", FSmall, dim, 664, 676);
             }
         }
 

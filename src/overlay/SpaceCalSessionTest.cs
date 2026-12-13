@@ -15,7 +15,7 @@ namespace UtkVrOverlay
             public bool NodOk = true;
             public SE3 World = new SE3(Quat.Exp(new Vec3(0.01, 2.1, -0.015)), new Vec3(1.4, 0.25, -0.8));   // UTK -> SteamVR
             public SE3 HeadMount = new SE3(Quat.Exp(new Vec3(0.4, 0.3, -1.2)), new Vec3(0.02, 0.12, 0.05));
-            public string HeadSerial = "HEAD";
+            public string HeadSerial = "HEAD", OnFoot = "FOOT";
             public bool HeadsetOff;
             public SE3 DriverOffset = SE3.Identity;
             public bool DriverOn;
@@ -23,9 +23,14 @@ namespace UtkVrOverlay
             public readonly SpaceCalSession S = new SpaceCalSession();
             public readonly Dictionary<string, SE3> Mounts = new Dictionary<string, SE3>();
             public string Last = "";
+            public Vec3? Tilt;
+            public double Latency = double.NaN;
             public readonly List<string> Notes = new List<string>();
             readonly Random rng = new Random(7);
             readonly SE3 originalWorld;
+            public bool Smoothed;                // offset is added before the filter of the bridge's SteamVR driver (pose relay)
+            readonly Dictionary<string, SE3> filter = new Dictionary<string, SE3>();
+            double nextPacket;
             SE3 frozen;
             bool wasOff;
             double phase;                        // advances with activity, so that motion stops smoothly
@@ -37,6 +42,10 @@ namespace UtkVrOverlay
                 S.LoadMount = delegate(string sn) { SE3 m; return Mounts.TryGetValue(sn, out m) ? (SE3?)m : null; };
                 S.SaveMount = delegate(string sn, SE3 m) { Mounts[sn] = m; Last = sn; };
                 S.LastHeadTracker = delegate { return Last; };
+                S.LoadTilt = delegate { return Tilt; };
+                S.SaveTilt = delegate(Vec3 v) { Tilt = v; };
+                S.LoadLatency = delegate { return Latency; };
+                S.SaveLatency = delegate(double ms) { Latency = ms; };
                 S.Notify = delegate(string t, bool ok) { Notes.Add(T.ToString("F1") + "s " + t); };
             }
 
@@ -80,12 +89,22 @@ namespace UtkVrOverlay
                     foreach (var kv in new Dictionary<string, SE3> {
                         { HeadSerial, Head(tu) * HeadMount },
                         { "WAIST", Body(tu) * new SE3(Quat.Exp(new Vec3(0.2, 0, 0)), new Vec3(0, 0, 0.1)) },
-                        { "FOOT", Foot(tu) } })
+                        { OnFoot, Foot(tu) } })
                     {
                         SE3 raw = inv * kv.Value;
                         raw = new SE3(Quat.Exp(Noise(0.002)) * raw.R, raw.T + Noise(0.0015));
-                        seen[kv.Key] = DriverOn ? DriverOffset * raw : raw;
+                        SE3 p = DriverOn ? DriverOffset * raw : raw, f;
+                        if (Smoothed)
+                        {
+                            // 50 Hz packets, then the filter with its slowest settings
+                            if (!filter.TryGetValue(kv.Key, out f)) f = p;
+                            else if (T >= nextPacket) f = new SE3(Quat.Slerp(f.R, p.R, 0.45), f.T + (p.T - f.T) * 0.35);
+                            filter[kv.Key] = f;
+                            p = f;
+                        }
+                        seen[kv.Key] = p;
                     }
+                    if (T >= nextPacket) nextPacket = T + 0.02;
                     S.Step(T, hmd, seen);
                     if (S.Phase == CalPhase.Solving) Thread.Sleep(5);
                     if (each != null) each();
@@ -206,6 +225,56 @@ namespace UtkVrOverlay
             s.DriverReachable = true;
             t = s.RunUntil(() => s.S.Phase == CalPhase.Running, 60);
             Check("waits for the driver", waiting && t > 0, t.ToString("F1") + "s");
+
+            // 10. Through the pose relay: the offset passes the smoothing filter of the bridge's driver
+            s = new Sim { Smoothed = true }; s.S.OutputIsSmoothed = true;
+            s.DriverOn = true; s.DriverOffset = s.World;
+            s.S.StartContinuous("", s.T);
+            t = s.RunUntil(() => s.S.Phase == CalPhase.Running, 60);
+            s.Run(30);
+            Check("relay: continuous", t > 0 && s.ErrMm() < 20, "locked after " + t.ToString("F1") + "s, " + s.ErrMm().ToString("F1") + " mm");
+            s.Recenter = new SE3(Quat.Exp(new Vec3(0, 0.7, 0)), new Vec3(0.9, 0.0, -0.6));
+            t = s.RunUntil(() => s.ErrMm() < 40, 30);
+            worst = 0;
+            s.Run(5);
+            s.Run(40, delegate { worst = Math.Max(worst, s.ErrMm()); });
+            Check("relay: recenter", t > 0 && t < 4 && worst < 30 && s.S.Engine.JumpCount <= 2, "after " + t.ToString("F1") + "s, then worst " + worst.ToString("F1") + " mm, jumps " + s.S.Engine.JumpCount);
+            s.S.Stop();
+            s.S.StartOnce(SpaceCalSession.TargetHmd, "", 250, s.T);
+            t = s.RunUntil(() => !s.S.Active, 90);
+            Check("relay: one-shot", t > 0 && s.S.LastResultOk && s.ErrMm() < 20, t.ToString("F1") + "s, " + s.ErrMm().ToString("F1") + " mm");
+            double worstMm = 0;
+            s.S.StartContinuous("", s.T);
+            t = s.RunUntil(() => { worstMm = Math.Max(worstMm, s.ErrMm()); return s.S.Phase == CalPhase.Running; }, 60);
+            Check("relay: a new run goes on with the old offset until it knows better", t > 0 && worstMm < 20 && s.DriverOn, "worst " + worstMm.ToString("F1") + " mm");
+            s.S.Stop();
+            s.S.Adopt(true, s.World);
+            Check("relay: offset from before is taken over", s.S.HasApplied, "");
+
+            // 11. The same tracker, strapped on quite differently: its old mount is no use, it has to be learned again
+            s = new Sim(); s.Last = "HEAD"; s.Mounts["HEAD"] = new SE3(s.HeadMount.R * Quat.Exp(new Vec3(0.5, 0.4, 0.3)), s.HeadMount.T + new Vec3(0.04, 0, 0));
+            s.S.StartContinuous("", s.T);
+            t = s.RunUntil(() => s.S.Phase == CalPhase.Running, 60);
+            s.Run(10);
+            Check("strapped on quite differently: learned again", t > 0 && t < 20 && s.S.Tracker == "HEAD" && s.ErrMm() < 15, "after " + t.ToString("F1") + "s, " + s.ErrMm().ToString("F1") + " mm");
+            s = new Sim(); s.Mounts["HEAD"] = new SE3(s.HeadMount.R * Quat.Exp(new Vec3(0.5, 0.4, 0.3)), s.HeadMount.T);
+            s.S.StartContinuous("HEAD", s.T);
+            t = s.RunUntil(() => s.S.Phase == CalPhase.Running, 60);
+            s.Run(10);
+            Check("  also when the tracker was chosen by hand", t > 0 && t < 20 && s.ErrMm() < 15, "after " + t.ToString("F1") + "s, " + s.ErrMm().ToString("F1") + " mm");
+
+            // 12. The tracker falls off after a while, then the player stops: the last good offset stays, not the one from before
+            s = new Sim { Smoothed = true }; s.S.OutputIsSmoothed = true;
+            s.S.Adopt(true, new SE3(Quat.Exp(new Vec3(0, 1, 0)), new Vec3(2, 0, 2))); s.DriverOn = true; s.DriverOffset = s.S.AppliedWorld;
+            s.S.StartContinuous("", s.T);
+            s.RunUntil(() => s.S.Phase == CalPhase.Running, 60);
+            s.Run(10);
+            s.HeadSerial = "GONE"; s.OnFoot = "HEAD";       // now moves with the foot
+            t = s.RunUntil(() => s.S.Phase == CalPhase.Detecting, 40);
+            double left = s.ErrMm();
+            s.S.Stop();
+            s.Run(1);
+            Check("tracker falls off, then stop: the last good offset stays", t > 0 && s.ErrMm() < 60, "noticed after " + t.ToString("F1") + "s, " + left.ToString("F0") + " mm then, " + s.ErrMm().ToString("F0") + " mm after stopping");
 
             Console.WriteLine(failed == 0 ? "ALL PASS" : failed + " FAILED");
             return failed == 0 ? 0 : 1;

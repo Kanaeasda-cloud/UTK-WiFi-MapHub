@@ -25,7 +25,7 @@ namespace UtkVrOverlay
         const double MoveDeg = 4.0;       // a step counts as movement from here
         const int MinMoves = 12;
         const double GoodScore = 0.22;
-        static readonly double[] Lags = { -0.02, 0.0, 0.02, 0.04, 0.06, 0.08 };
+        static readonly double[] Lags = { -0.02, 0.0, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12 };
 
         readonly List<Rot> refHist = new List<Rot>();
         readonly Dictionary<string, List<Rot>> hist = new Dictionary<string, List<Rot>>();
@@ -35,6 +35,7 @@ namespace UtkVrOverlay
         public bool Ambiguous { get; private set; }        // moved enough, but no tracker stands out
         public string BestSerial { get; private set; }
         public double BestScore { get; private set; }
+        public double BestLagMs { get; private set; }      // how far that tracker is behind the target
 
         static void Push(List<Rot> l, double t, Quat r)
         {
@@ -85,8 +86,12 @@ namespace UtkVrOverlay
             {
                 if (!trackers.ContainsKey(kv.Key)) continue;
                 double score = double.MaxValue;
-                foreach (double lag in Lags)
+                var byLag = new double[Lags.Length];
+                int at = 0;
+                for (int k = 0; k < Lags.Length; k++)
                 {
+                    double lag = Lags[k];
+                    byLag[k] = double.MaxValue;
                     double diff = 0, power = 0;
                     int n = 0;
                     for (double t = now - 0.1; t > now - WindowSec; t -= GridSec)
@@ -100,9 +105,20 @@ namespace UtkVrOverlay
                         n++;
                     }
                     if (n < 20 || power < 1e-6) continue;
-                    score = Math.Min(score, Math.Sqrt(diff / power));
+                    byLag[k] = diff / power;
+                    if (Math.Sqrt(byLag[k]) < score) { score = Math.Sqrt(byLag[k]); at = k; }
                 }
-                if (score < best) { second = best; best = score; bestSn = kv.Key; }
+                if (score < best)
+                {
+                    second = best; best = score; bestSn = kv.Key;
+                    double side = 0;        // between the steps of 20 ms
+                    if (at > 0 && at < Lags.Length - 1 && byLag[at - 1] < double.MaxValue && byLag[at + 1] < double.MaxValue)
+                    {
+                        double bend = byLag[at - 1] + byLag[at + 1] - 2 * byLag[at];
+                        if (bend > 1e-12) side = Math.Max(-0.5, Math.Min(0.5, 0.5 * (byLag[at - 1] - byLag[at + 1]) / bend));
+                    }
+                    BestLagMs = (Lags[at] + side * 0.02) * 1000.0;
+                }
                 else if (score < second) second = score;
             }
             BestSerial = bestSn;
@@ -120,12 +136,21 @@ namespace UtkVrOverlay
         public readonly ContinuousCalEngine Engine = new ContinuousCalEngine();
         public BatchHandCalibrator Batch { get; private set; }
 
-        // Sends the offset (or "no offset") to the driver for all UTKs; false when the driver is not reachable.
+        // Sends the offset (or "no offset") for all UTKs to the pose relay or the SpaceCalibrator driver; false when not reachable.
         public Func<bool, SE3, bool> Apply;
+        public string OutputName = "SpaceCalibrator 驱动";
+        // The relay corrects poses before the smoothing filter of the bridge's SteamVR driver, so a big change takes
+        // some frames to arrive. Poses read meanwhile are a mix of both offsets and must not be used.
+        public bool OutputIsSmoothed;
+        public string WaitText = "";        // why the run cannot begin yet, if the caller knows
         public Action<string, bool> Notify = delegate { };          // text, good news
         public Func<string, SE3?> LoadMount = delegate { return null; };
         public Action<string, SE3> SaveMount = delegate { };        // tracker on the headset
         public Func<string> LastHeadTracker = delegate { return ""; };
+        public Func<double> LoadLatency = delegate { return double.NaN; };      // how far the UTKs are behind the headset, ms
+        public Action<double> SaveLatency = delegate { };
+        public Func<Vec3?> LoadTilt = delegate { return null; };                // of the UTK map against SteamVR: x and z, rad
+        public Action<Vec3> SaveTilt = delegate { };
         public Action<string, SE3, SE3> SaveProfile = delegate { };
 
         public CalPhase Phase { get; private set; }
@@ -146,11 +171,13 @@ namespace UtkVrOverlay
         double settleUntil, detectSince, lastSave;
         int samples;
         SE3 lastRef;
+        Vec3 lastSeen = Vec3.Zero;
         double refSameSince = -1;
         bool hasLastRef;
         double relockSince = -1;
         const double RelockGiveUpSec = 15.0;
         bool skipRemembered;
+        string rejected = "";       // tracker whose remembered mount turned out wrong in this run
         volatile int solveState;   // 0 none, 1 running, 2 solved, 3 failed
         int solveId;
         SE3 solvedW, solvedM;
@@ -192,6 +219,7 @@ namespace UtkVrOverlay
             refSameSince = -1;
             LastResult = "";
             skipRemembered = false;
+            rejected = "";
             // Another program may have left an offset in the driver. Without clearing it the already corrected
             // positions would be taken for raw ones, and the result would be "no correction needed".
             Phase = CalPhase.Clearing;
@@ -201,20 +229,24 @@ namespace UtkVrOverlay
 
         void TryClear(double now)
         {
-            if (Apply == null || !Apply(false, SE3.Identity)) { settleUntil = now + 0.5; return; }
-            HasApplied = false;
-            settleUntil = now + 0.3;
+            // Through the relay the offset in effect is known for certain. The run can go on with it, and nothing hops about meanwhile.
+            bool keep = OutputIsSmoothed && HasApplied;
+            if (Apply == null || !(keep ? Apply(true, AppliedWorld) : Apply(false, SE3.Identity))) { settleUntil = now + 0.5; return; }
+            HasApplied = keep;
+            settleUntil = now + (OutputIsSmoothed ? 0.6 : 0.3);
             detectSince = now;
             if (AutoTracker) Phase = CalPhase.Detecting;
             else TrackerFound(now);
         }
 
-        void TrackerFound(double now)
+        void TrackerFound(double now, double latencyMs = double.NaN)
         {
             Phase = CalPhase.Collecting;
             relockSince = -1;
-            if (!Continuous) { Batch = new BatchHandCalibrator(samples); Batch.Start(samples); return; }
-            SE3? mount = LoadMount(Tracker);
+            if (!Continuous) { Batch = new BatchHandCalibrator(samples); Batch.Start(samples, LoadTilt()); return; }
+            Engine.StartLatencyMs = double.IsNaN(latencyMs) ? LoadLatency() : latencyMs;
+            SE3? mount = Tracker == rejected ? null : LoadMount(Tracker);
+            Engine.StartTilt = LoadTilt();
             if (mount.HasValue) Engine.StartFromMount(mount.Value);
             else Engine.Reset(false);
         }
@@ -249,11 +281,29 @@ namespace UtkVrOverlay
 
         bool ApplyWorld(SE3 w, double now)
         {
+            // How far the change moves things near the tracker and half a metre beside it
+            double mm = 1e6;
+            if (HasApplied)
+            {
+                SE3 d = w * AppliedWorld.Inverse();
+                mm = 1000 * ((d.R.Rotate(lastSeen) + d.T - lastSeen).Norm() + 0.5 * d.R.Log().Norm());
+                if (mm < 0.3 && Phase == CalPhase.Running) return true;
+            }
             if (Apply == null || !Apply(true, w)) return false;
             AppliedWorld = w;
             HasApplied = true;
-            settleUntil = now + 0.06;   // poses already on their way still carry the old offset
+            // Poses already on their way still carry the old offset, and the filter lets go of 1/e of it in about 50 ms.
+            // For the millimetres of continuous calibration that does not matter; after a leap they must not be used.
+            if (mm > 3) settleUntil = now + (OutputIsSmoothed ? Math.Min(0.6, 0.06 + 0.055 * Math.Log(mm / 0.5)) : 0.06);
             return true;
+        }
+
+        // The relay still holds an offset from before this program started (or none any more).
+        public void Adopt(bool on, SE3 w)
+        {
+            if (Active) return;
+            HasApplied = on;
+            AppliedWorld = on ? w : SE3.Identity;
         }
 
         public bool ApplySaved(SE3 w) { return !Active && ApplyWorld(w, 0); }
@@ -284,7 +334,7 @@ namespace UtkVrOverlay
             if (!Active) return;
             if (Phase == CalPhase.Clearing)
             {
-                InputText = "等待 SpaceCalibrator 驱动…";
+                InputText = "等待" + OutputName + "…";
                 if (now >= settleUntil) TryClear(now);
                 return;
             }
@@ -329,11 +379,12 @@ namespace UtkVrOverlay
                 string found = matcher.Feed(now, target.Value.R, seen);
                 if (found == null) return;
                 Tracker = found;
-                TrackerFound(now);
+                TrackerFound(now, matcher.BestLagMs);
                 Notify("已识别：" + found, true);
                 return;
             }
 
+            lastSeen = seen[Tracker].T;
             SE3 raw = toRaw * seen[Tracker];
             if (!Continuous)
             {
@@ -344,16 +395,11 @@ namespace UtkVrOverlay
             bool updated = Engine.Feed(target.Value, raw, now, false);
             if (!Engine.NeedsRelock) relockSince = -1;
             else if (relockSince < 0) relockSince = now;
-            else if (AutoTracker && now - relockSince > RelockGiveUpSec)
+            else if (AutoTracker && now - relockSince > (Engine.NotRigid ? 0.5 : RelockGiveUpSec)) { Search(now, "这台 UTK 没有跟着头显动，重新识别"); return; }
+            if (Engine.MountRejected && rejected != Tracker)
             {
-                skipRemembered = true;
-                relockSince = -1;
-                Tracker = "";
-                matcher = new MotionMatcher();
-                detectSince = now;
-                Phase = CalPhase.Detecting;
-                Notify("这台 UTK 没有跟着头显动，重新识别", false);
-                return;
+                rejected = Tracker;
+                if (AutoTracker) { Search(now, "UTK 的佩戴位置和上次不同，重新识别"); return; }
             }
             if (!updated) return;
             if (Engine.MountUnverified) return;
@@ -370,8 +416,26 @@ namespace UtkVrOverlay
             {
                 lastSave = now;
                 SaveProfile(Tracker, Engine.WorldTransform, Engine.MountTransform);
-                if (Engine.InlierCount > 0) SaveMount(Tracker, Engine.MountTransform);
+                if (Engine.MountConfirmed)
+                {
+                    SaveMount(Tracker, Engine.MountTransform);
+                    SaveTilt(new Vec3(Engine.TiltX, 0, Engine.TiltZ));
+                }
+                if (Engine.LatencyKnown) SaveLatency(Engine.EstimatedLatencyMs);
             }
+        }
+
+        // Find out from the movement which tracker is on the headset, whatever was remembered
+        void Search(double now, string why)
+        {
+            if (Phase == CalPhase.Running) { hasBackup = HasApplied; backup = AppliedWorld; }     // what worked last is what stopping goes back to
+            skipRemembered = true;
+            relockSince = -1;
+            Tracker = "";
+            matcher = new MotionMatcher();
+            detectSince = now;
+            Phase = CalPhase.Detecting;
+            Notify(why, false);
         }
 
         void BeginSolve()
@@ -396,10 +460,11 @@ namespace UtkVrOverlay
             if (solveState == 2)
             {
                 solveState = 0;
-                if (!ApplyWorld(solvedW, now)) { solveState = 2; InputText = "等待 SpaceCalibrator 驱动…"; return; }
+                if (!ApplyWorld(solvedW, now)) { solveState = 2; InputText = "等待" + OutputName + "…"; return; }
                 Phase = CalPhase.Idle;
                 SaveProfile(Tracker, solvedW, solvedM);
-                if (Target == TargetHmd) SaveMount(Tracker, solvedM);
+                SaveTilt(new Vec3(Batch.TiltX, 0, Batch.TiltZ));
+                if (Target == TargetHmd) { SaveMount(Tracker, solvedM); SaveLatency(Batch.EstimatedLatencyMs); }
                 Finish("校准完成，误差 " + Batch.RmsPosMm.ToString("F1") + " 毫米", true);
             }
             else if (solveState == 3)
@@ -407,7 +472,8 @@ namespace UtkVrOverlay
                 solveState = 0;
                 Phase = CalPhase.Idle;
                 bool back = Restore();
-                Finish("校准没有成功，请把 UTK 和" + TargetName(Target) + "固定紧，动作大一点再试" + (back ? "（已恢复原来的校准）" : ""), false);
+                Finish((Batch.Slipped ? "UTK 和" + TargetName(Target) + "之间滑动了，请固定紧再试一次"
+                    : "校准没有成功，请把 UTK 和" + TargetName(Target) + "固定紧，动作大一点再试") + (back ? "（已恢复原来的校准）" : ""), false);
             }
         }
 
@@ -420,10 +486,7 @@ namespace UtkVrOverlay
                 {
                     case CalPhase.Detecting: return (int)(matcher.MoveProgress * 30);
                     case CalPhase.Collecting:
-                        if (!Continuous) return 30 + (int)(65 * Math.Min(1.0, Batch.CollectedCount / (double)Math.Max(1, Batch.TargetSamples)));
-                        double p = Math.Min(Engine.SampleCount / 30.0, Math.Min(Engine.SampleCount < 30 ? 1.0 : Engine.MaxAngleSpanDeg / 25.0,
-                            Engine.SampleCount < 30 ? 1.0 : Engine.SecondAxisDeg / 8.0));
-                        return 30 + (int)(65 * Math.Max(0, Math.Min(1.0, p)));
+                        return 30 + (int)(65 * (Continuous ? Engine.Progress : Batch.Progress));
                     case CalPhase.Solving: return 97;
                     case CalPhase.Running: return 100;
                     default: return 0;
@@ -435,7 +498,7 @@ namespace UtkVrOverlay
         public string Instruction(double now)
         {
             if (Phase == CalPhase.Idle) return LastResult;
-            if (Phase == CalPhase.Clearing) return "正在连接 SpaceCalibrator 驱动…";
+            if (Phase == CalPhase.Clearing) return WaitText.Length > 0 ? WaitText : "正在连接" + OutputName + "…";
             if (InputLost && Phase != CalPhase.Solving) return InputText;
             bool hmd = Target == TargetHmd;
             if (Phase == CalPhase.Detecting)
@@ -447,15 +510,14 @@ namespace UtkVrOverlay
             }
             if (Phase == CalPhase.Solving) return "正在计算…";
             if (Phase == CalPhase.Running)
-                return Engine.NeedsRelock ? "追踪器的佩戴位置变了，请左右转头、点头" : "持续校准中，正常游玩即可";
-            if (!Continuous)
-            {
-                if (Batch.CollectedCount >= Batch.TargetSamples && !Batch.CoverageOk)
-                    return hmd ? "还差一点：请上下点头" : "还差一点：请换个方向翻转手腕";
-                return hmd ? "请慢慢左右转头、上下点头" : "贴紧" + TargetName(Target) + "，慢慢画 8 字并翻转手腕";
-            }
-            if (Engine.MountUnverified) return "正在对齐，请保持头部平稳一秒";
-            if (Engine.SampleCount >= 30 && Engine.MaxAngleSpanDeg >= 25.0) return "还差一点：请上下点头";
+                return !Engine.NeedsRelock ? "持续校准中，正常游玩即可"
+                    : Engine.NotRigid ? "UTK 没有跟着头显动，请确认它固定在头显上" : "UTK 的佩戴位置变了，请左右转头、点头";
+            if (Continuous && Engine.MountUnverified) return "正在对齐，请保持头部平稳一秒";
+            if (Continuous ? Engine.NotRigid : Batch.NotRigid) return "UTK 没有跟着" + TargetName(Target) + "动，请贴紧或固定好";
+            if (!hmd) return Batch.Progress > 0.8 ? "快好了，请再换个方向翻转手腕" : "贴紧" + TargetName(Target) + "，慢慢画 8 字并翻转手腕";
+            double nod = Continuous ? Engine.NodDeg : Batch.NodDeg, turn = Continuous ? Engine.TurnDeg : Batch.TurnDeg;
+            if (turn >= 25 && nod < 15) return "很好，再上下点几下头";
+            if (nod >= 15 && turn < 25) return "很好，再左右转转头";
             return "请慢慢左右转头、上下点头";
         }
     }
@@ -465,8 +527,7 @@ namespace UtkVrOverlay
     {
         static readonly object sync = new object();
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
-        public static string FilePath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UTK Hub", "space_cal_settings.json");
+        public static string FilePath = Path.Combine(HubData.Dir, "space_cal_settings.json");
 
         static Dictionary<string, object> Read()
         {
@@ -495,6 +556,42 @@ namespace UtkVrOverlay
         public static void SetFlag(string name, bool value)
         {
             lock (sync) { var d = Read(); d[name] = value; Write(d); }
+        }
+
+        public static Vec3? MapTilt
+        {
+            get
+            {
+                lock (sync)
+                {
+                    object v;
+                    var a = Read().TryGetValue("mapTilt", out v) ? v as System.Collections.ArrayList : null;
+                    if (a == null || a.Count != 2) return null;
+                    try
+                    {
+                        var t = new Vec3(Convert.ToDouble(a[0]), 0, Convert.ToDouble(a[1]));
+                        return t.Norm() < 0.05 ? (Vec3?)t : null;
+                    }
+                    catch { return null; }
+                }
+            }
+            set { lock (sync) { var d = Read(); d["mapTilt"] = new[] { Math.Round(value.Value.X, 6), Math.Round(value.Value.Z, 6) }; Write(d); } }
+        }
+
+        public static double LatencyMs
+        {
+            get
+            {
+                lock (sync)
+                {
+                    object v;
+                    double d;
+                    if (!Read().TryGetValue("latencyMs", out v) || v == null) return double.NaN;
+                    try { d = Convert.ToDouble(v); } catch { return double.NaN; }
+                    return d >= -40 && d <= 160 ? d : double.NaN;
+                }
+            }
+            set { lock (sync) { var d = Read(); d["latencyMs"] = Math.Round(value, 1); Write(d); } }
         }
 
         public static string LastHeadTracker
