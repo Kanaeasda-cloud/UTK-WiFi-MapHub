@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-12-14（未发布）— 桌面端空间校准、头显目标、一键持续校准
+
+- **桌面程序新增「空间校准」页**（`src/hub/SpaceCalPanel.cs`）：校准仍由 VR 后台执行，桌面端经本机管道 `UTKHubSpaceCal` 控制，两边状态一致、不会互抢驱动。
+- **一次校准可选左手柄、右手柄、头显**；手套类控制器的位置来自 UTK，不再当作目标。
+- **持续校准一键开始**（`src/overlay/SpaceCalSession.cs`）：自动识别头显上的 UTK；记住佩戴位置，下次约一秒对齐；头显回中后自动修正；UTK 挪位后自动重新学习；可随 SteamVR 自动开始；有中文语音提示。
+- **修复**：从 SpaceCalibrator 接管时没有清除驱动里的旧偏移，会算出并保存「零偏移」，覆盖正确的校准。
+- **修复**：偏移只发给 UTK，不再影响其他类型的追踪器。
+- 新增模拟测试 `src/overlay/test_calibration.bat`，不需要 SteamVR。
+
 ## 2026-12-09 (v1.1.0) — SteamVR Dashboard Overlay + 极致优化持续校准
 
 - **新增 SteamVR Dashboard Overlay**（`src/overlay/UtkVrOverlay.cs`）：

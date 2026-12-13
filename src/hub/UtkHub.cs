@@ -1099,7 +1099,8 @@ namespace UtkHub
         readonly Label svcText = new Label();
         readonly Panel svcDot = new Panel();
         readonly Button btnSvcToggle, btnOffAll, btnMb, btnMbCancel, btnSync, btnUsb;
-        readonly FluentPivotButton tabMapBtn, tabScanBtn;
+        readonly FluentPivotButton tabCalBtn, tabMapBtn, tabScanBtn;
+        readonly SpaceCalPanel calPanel = new SpaceCalPanel();
         readonly Panel mapHubPanel = new Panel();
         readonly TableLayoutPanel scanPanel = new TableLayoutPanel();
         readonly FluentToggleSwitch chkFusion = new FluentToggleSwitch();
@@ -1238,11 +1239,13 @@ namespace UtkHub
             tabBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             tabBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             var tabLeft = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, BackColor = Theme.Panel };
+            tabCalBtn = new FluentPivotButton("空间校准");
+            tabCalBtn.Margin = new Padding(0, 0, 12, 0);
             tabMapBtn = new FluentPivotButton("地图管理");
             tabScanBtn = new FluentPivotButton("房间扫描");
             tabMapBtn.Margin = new Padding(0, 0, 12, 0);
             tabScanBtn.Margin = new Padding(0, 0, 0, 0);
-            tabLeft.Controls.AddRange(new Control[] { tabMapBtn, tabScanBtn });
+            tabLeft.Controls.AddRange(new Control[] { tabCalBtn, tabMapBtn, tabScanBtn });
 
             btnSync = Theme.MakeButton("点对点互传", Theme.Surface);
             btnSync.Font = Theme.Small;
@@ -1617,12 +1620,17 @@ namespace UtkHub
 
             tabBody.Controls.Add(scanPanel);
             tabBody.Controls.Add(mapHubPanel);
+            calPanel.Dock = DockStyle.Fill;
+            calPanel.FindOverlay = FindVrOverlayExe;
+            calPanel.AutoStartEnabled = delegate { if (!chkVrAutoLaunch.Checked) chkVrAutoLaunch.Checked = true; ToggleVrAutoLaunch(); };
+            tabBody.Controls.Add(calPanel);
             rightHost.Controls.Add(tabBar, 0, 0);
             rightHost.Controls.Add(tabBody, 0, 1);
 
-            tabMapBtn.Click += delegate { SwitchRightTab(true); };
-            tabScanBtn.Click += delegate { SwitchRightTab(false); };
-            SwitchRightTab(true);
+            tabCalBtn.Click += delegate { SwitchRightTab(0); };
+            tabMapBtn.Click += delegate { SwitchRightTab(1); };
+            tabScanBtn.Click += delegate { SwitchRightTab(2); };
+            SwitchRightTab(0);
 
             var split = new TableLayoutPanel();
             split.Dock = DockStyle.Fill; split.ColumnCount = 2; split.RowCount = 1;
@@ -1643,6 +1651,7 @@ namespace UtkHub
                 Location = new Point(work.Left + (work.Width - Width) / 2, work.Top + (work.Height - Height) / 2);
                 EnsureBackend();
                 new Thread(PollLoop) { IsBackground = true }.Start();
+                calPanel.Start();
             };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
@@ -1658,12 +1667,15 @@ namespace UtkHub
             };
         }
 
-        void SwitchRightTab(bool showMapHub)
+        void SwitchRightTab(int tab)     // 0 calibration, 1 maps, 2 room scan
         {
-            mapHubPanel.Visible = showMapHub;
-            scanPanel.Visible = !showMapHub;
-            tabMapBtn.Active = showMapHub;
-            tabScanBtn.Active = !showMapHub;
+            calPanel.Visible = tab == 0;
+            mapHubPanel.Visible = tab == 1;
+            scanPanel.Visible = tab == 2;
+            tabCalBtn.Active = tab == 0;
+            tabMapBtn.Active = tab == 1;
+            tabScanBtn.Active = tab == 2;
+            btnSync.Visible = tab != 0;
         }
 
         string FindVrOverlayExe()

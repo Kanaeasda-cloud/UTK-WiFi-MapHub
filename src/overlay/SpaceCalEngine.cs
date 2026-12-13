@@ -334,6 +334,28 @@ namespace UtkVrOverlay
         int driftStreak;
         int replaceCursor;
 
+        // Jump recovery. The mount (reference -> tracker) is rigid, so once it is known every single frame
+        // gives the world transform. A steady disagreement means the playspace moved (headset recentered, or the
+        // UTK relocalized): correct at once. A disagreement that keeps changing means the mount itself is wrong.
+        const double JumpPosM = 0.06;
+        const double JumpRotDeg = 4.0;
+        const double JumpHoldSec = 1.0;
+        const double JumpHoldFastSec = 0.6;   // right after starting from a remembered mount
+        const double MountWrongSec = 5.0;
+        struct JumpFrame { public double T; public SE3 Pred; public SE3 Tgt; }
+        readonly List<JumpFrame> jumpBuf = new List<JumpFrame>(256);
+        double jumpBadSince = -1;
+        bool mountUnverified;
+        bool relock;
+        int mountDriftStreak;
+        double lastSnapTime = -1000;
+
+        public bool LastUpdateWasSnap { get; private set; }
+        public int JumpCount { get; private set; }
+        public double LiveErrorMm { get; private set; }
+        public double SecondAxisDeg { get; private set; }
+        public bool NeedsRelock { get { return relock; } }
+
         public SE3 WorldTransform { get; private set; }
         public SE3 MountTransform { get; private set; }
         public bool HasValidSolution { get; private set; }
@@ -360,6 +382,20 @@ namespace UtkVrOverlay
             StatusText = "已加载上次校准配置，持续微调中";
         }
 
+        // Start from a mount remembered from an earlier session: the world transform then comes from the first
+        // steady second, without any head movement. A wrong (moved) mount is found and relearned by itself.
+        public void StartFromMount(SE3 mount)
+        {
+            Reset(false);
+            WorldTransform = SE3.Identity;
+            MountTransform = mount;
+            HasValidSolution = true;
+            mountUnverified = true;
+            StatusText = "正在用上次的佩戴位置对齐…";
+        }
+
+        public bool MountUnverified { get { return mountUnverified; } }
+
         public void Reset(bool keepTransform)
         {
             reservoir.Clear();
@@ -371,8 +407,18 @@ namespace UtkVrOverlay
             InlierCount = 0;
             lastSolveTime = 0;
             lastLatencySweepTime = 0;
+            jumpBuf.Clear();
+            jumpBadSince = -1;
+            relock = false;
+            mountDriftStreak = 0;
+            mountUnverified = false;
+            lastSnapTime = -1000;
+            LastUpdateWasSnap = false;
+            SecondAxisDeg = 0;
             if (!keepTransform)
             {
+                JumpCount = 0;
+                LiveErrorMm = 0;
                 WorldTransform = SE3.Identity;
                 MountTransform = SE3.Identity;
                 HasValidSolution = false;
@@ -386,6 +432,8 @@ namespace UtkVrOverlay
         public void NotifyTrackingInvalid(double nowSec)
         {
             hasLastRaw = false;
+            jumpBuf.Clear();
+            jumpBadSince = -1;
             invalidUntilTime = nowSec + 0.6;
             if (HasValidSolution) StatusText = "追踪短暂丢失，已冻结当前校准防止跳变";
         }
@@ -410,6 +458,7 @@ namespace UtkVrOverlay
         // Feed one synchronized pair of (refPose, rawTargetPose). Returns true if a new solve updated WorldTransform.
         public bool Feed(SE3 refPose, SE3 rawTargetPose, double nowSec, bool forceSolve)
         {
+            LastUpdateWasSnap = false;
             // Record full-rate HMD pose history (keep last 8 seconds) for Wi-Fi latency SLERP alignment
             refHistory.Add(new TimedPose { T = nowSec, Pose = refPose });
             while (refHistory.Count > 600 && nowSec - refHistory[0].T > 8.0)
@@ -449,6 +498,13 @@ namespace UtkVrOverlay
             SE3 alignedRef = Math.Abs(EstimatedLatencyMs) > 0.5
                 ? InterpRefHistory(nowSec - EstimatedLatencyMs * 0.001, refPose)
                 : refPose;
+
+            if (HasValidSolution && !relock)
+            {
+                bool disagree;
+                if (TrackJump(alignedRef, rawTargetPose, nowSec, out disagree)) return true;
+                if (disagree) return false;   // keep frames from before and after a jump apart
+            }
 
             // 2. Spatial-angular diversity filter
             bool accept = reservoir.Count == 0;
@@ -496,11 +552,94 @@ namespace UtkVrOverlay
                 return false;
 
             lastSolveTime = nowSec;
-            return SolveAndUpdate(nowSec, forceSolve);
+            return SolveAndUpdate(nowSec, forceSolve || relock);
+        }
+
+        // True when the world transform was corrected in one step.
+        bool TrackJump(SE3 refPose, SE3 tgt, double now, out bool disagree)
+        {
+            SE3 pred = refPose * MountTransform;
+            SE3 cur = WorldTransform * tgt;
+            double ep = (pred.T - cur.T).Norm();
+            double er = Quat.AngleDeg(pred.R, cur.R);
+            LiveErrorMm = LiveErrorMm <= 0 ? ep * 1000.0 : LiveErrorMm * 0.95 + ep * 1000.0 * 0.05;
+            disagree = ep > JumpPosM || er > JumpRotDeg || mountUnverified;
+            if (!disagree)
+            {
+                jumpBuf.Clear();
+                jumpBadSince = -1;
+                return false;
+            }
+            if (jumpBadSince < 0) jumpBadSince = now;
+            jumpBuf.Add(new JumpFrame { T = now, Pred = pred, Tgt = tgt });
+            double hold = mountUnverified ? JumpHoldFastSec : JumpHoldSec;
+            while (jumpBuf.Count > 0 && now - jumpBuf[0].T > hold * 1.5) jumpBuf.RemoveAt(0);
+
+            if (jumpBuf.Count >= 12 && now - jumpBuf[0].T >= hold)
+            {
+                SE3 w;
+                if (SteadyWorld(out w))
+                {
+                    WorldTransform = w;
+                    LiveErrorMm = 0;
+                    reservoir.Clear();          // samples from before the jump no longer apply
+                    replaceCursor = 0;
+                    driftStreak = 0;
+                    mountDriftStreak = 0;
+                    jumpBuf.Clear();
+                    jumpBadSince = -1;
+                    if (!mountUnverified) JumpCount++;
+                    // Two jumps close together are no recentering: the remembered mount is wrong. Learn it again.
+                    if (!mountUnverified && now - lastSnapTime < 20.0) relock = true;
+                    lastSnapTime = now;
+                    mountUnverified = false;
+                    LastUpdateWasSnap = true;
+                    StatusText = relock ? "追踪器的佩戴位置变了，正在重新学习（请左右转头、点头）" : "位置已自动对齐，持续校准中";
+                    return true;
+                }
+            }
+            if (now - jumpBadSince > MountWrongSec)
+            {
+                // No single world transform fits: the tracker sits differently on the headset than remembered.
+                relock = true;
+                mountUnverified = false;
+                reservoir.Clear();
+                replaceCursor = 0;
+                jumpBuf.Clear();
+                jumpBadSince = -1;
+                StatusText = "追踪器的佩戴位置变了，正在重新学习（请左右转头、点头）";
+            }
+            return false;
+        }
+
+        // The world transform that explains all buffered frames, if one does.
+        bool SteadyWorld(out SE3 world)
+        {
+            var qs = new List<Quat>(jumpBuf.Count);
+            Vec3 pm = Vec3.Zero, tm = Vec3.Zero;
+            foreach (var f in jumpBuf)
+            {
+                qs.Add(f.Pred.R * f.Tgt.R.Conjugate());
+                pm = pm + f.Pred.T; tm = tm + f.Tgt.T;
+            }
+            double k = 1.0 / jumpBuf.Count;
+            Quat r = LinearMath.MeanQuat(qs, null);
+            world = new SE3(r, pm * k - r.Rotate(tm * k));
+            foreach (var f in jumpBuf)
+            {
+                SE3 c = world * f.Tgt;
+                if ((c.T - f.Pred.T).Norm() > 0.03 || Quat.AngleDeg(c.R, f.Pred.R) > 2.0) return false;
+            }
+            return true;
         }
 
         // Check both max rotation span and 2-axis rotation observability (prevents pure-yaw degeneracy)
         bool CheckAngularObservability(out double maxSpanDeg, out double secondAxisDeg)
+        {
+            return RotationCoverage(reservoir, out maxSpanDeg, out secondAxisDeg);
+        }
+
+        public static bool RotationCoverage(List<CalSample> reservoir, out double maxSpanDeg, out double secondAxisDeg)
         {
             maxSpanDeg = 0;
             secondAxisDeg = 0;
@@ -607,16 +746,18 @@ namespace UtkVrOverlay
             double maxSpan, secondAxis;
             bool obsOk = CheckAngularObservability(out maxSpan, out secondAxis);
             MaxAngleSpanDeg = maxSpan;
-            if (!HasValidSolution && !obsOk)
+            SecondAxisDeg = secondAxis;
+            if ((!HasValidSolution || relock) && !obsOk)
             {
                 StatusText = maxSpan < 25.0
                     ? ("转动幅度不足 (" + maxSpan.ToString("F0") + "°/25°)，请多转头")
                     : ("需多轴旋转（请上下轻点头，副轴 " + secondAxis.ToString("F0") + "°/8°）");
                 return false;
             }
-            if (maxSpan < 18.0)
+            if (!obsOk)
             {
-                StatusText = "转动幅度不足 (" + maxSpan.ToString("F0") + "°/18°)，继续采样中";
+                // Turning about one axis only cannot tell the mount offset from the world offset: keep what we have.
+                StatusText = "校准保持中，正常活动时会自动微调";
                 return false;
             }
 
@@ -641,8 +782,11 @@ namespace UtkVrOverlay
             double rmsPos, rmsRot;
             int inliers;
             int lmIters = isWarm ? 10 : 22;
-            if (!RefineLevenbergMarquardt(initW, initM, lmIters, out candW, out candM, out rmsPos, out rmsRot, out inliers))
+            if (!RefineLevenbergMarquardt(initW, initM, lmIters, out candW, out candM, out rmsPos, out rmsRot, out inliers) && !isWarm)
+            {
+                StatusText = "样本还不一致，继续采集中…";
                 return false;
+            }
 
             // Tight quality gate (<= 35 mm / 2.8 deg)
             if (rmsPos > 0.035 || rmsRot > 2.8)
@@ -665,11 +809,20 @@ namespace UtkVrOverlay
             InlierCount = inliers;
             UpdateOnlineLatencyEstimate(candW, candM, nowSec);
 
-            if (!HasValidSolution || forceSnap)
+            // A clean solution that keeps asking for another mount: the tracker was moved on the headset.
+            bool mountMoved = isWarm && rmsPos < 0.015 && rmsRot < 1.5 &&
+                ((candM.T - MountTransform.T).Norm() > 0.02 || Quat.AngleDeg(candM.R, MountTransform.R) > 3.0);
+            mountDriftStreak = mountMoved ? mountDriftStreak + 1 : 0;
+
+            if (!HasValidSolution || forceSnap || mountDriftStreak >= 3)
             {
                 WorldTransform = candW;
                 MountTransform = candM;
                 HasValidSolution = true;
+                relock = false;
+                mountDriftStreak = 0;
+                LastUpdateWasSnap = true;
+                LiveErrorMm = 0;
                 driftStreak = 0;
                 StatusText = "已锁定校准 (" + inliers + "内点) · 误差 " + RmsPosMm.ToString("F1") + " mm / " + RmsRotDeg.ToString("F2") + "°";
                 return true;
@@ -952,6 +1105,8 @@ namespace UtkVrOverlay
         public int TargetSamples { get; private set; }
         public int CollectedCount { get { return collected.Count; } }
         public double MaxAngleSpanDeg { get; private set; }
+        public double SecondAxisDeg { get; private set; }
+        public bool CoverageOk { get; private set; }   // turned about two axes: the solution is unique
         public double EstimatedLatencyMs { get; private set; }
         public double RmsPosMm { get; private set; }
         public double RmsRotDeg { get; private set; }
@@ -970,6 +1125,8 @@ namespace UtkVrOverlay
             collected.Clear();
             hasLastTgt = false;
             MaxAngleSpanDeg = 0;
+            SecondAxisDeg = 0;
+            CoverageOk = false;
             EstimatedLatencyMs = 0;
             RmsPosMm = 0;
             RmsRotDeg = 0;
@@ -1006,23 +1163,19 @@ namespace UtkVrOverlay
                 if ((refPose.T - prev.RefPose.T).Norm() >= 0.004 || Quat.AngleDeg(refPose.R, prev.RefPose.R) >= 1.2)
                     accept = true;
             }
-            if (accept && collected.Count < TargetSamples)
+            // Keep going past the target (up to twice as many) while the movement covers one axis only.
+            if (accept && collected.Count < TargetSamples * 2)
             {
                 collected.Add(new CalSample { RefPose = refPose, TargetPose = rawTgtPose, TimeSec = nowSec });
                 if (collected.Count % 10 == 0 || collected.Count == TargetSamples)
                 {
-                    double span = 0;
-                    int step = Math.Max(1, collected.Count / 20);
-                    for (int i = 0; i < collected.Count; i += step)
-                        for (int j = i + step; j < collected.Count; j += step)
-                        {
-                            double a = Quat.AngleDeg(collected[i].RefPose.R, collected[j].RefPose.R);
-                            if (a > span) span = a;
-                        }
+                    double span, second;
+                    CoverageOk = ContinuousCalEngine.RotationCoverage(collected, out span, out second);
                     MaxAngleSpanDeg = span;
+                    SecondAxisDeg = second;
                 }
             }
-            return collected.Count >= TargetSamples;
+            return collected.Count >= TargetSamples && (CoverageOk || collected.Count >= TargetSamples * 2);
         }
 
         SE3 InterpRef(double t)
@@ -1065,7 +1218,7 @@ namespace UtkVrOverlay
         public bool Solve(out SE3 world, out SE3 mount)
         {
             world = SE3.Identity; mount = SE3.Identity;
-            if (collected.Count < 30) return false;
+            if (collected.Count < 30 || !CoverageOk) return false;
 
             // Step 1: Coarse latency sweep [-60ms, +60ms] in 10ms steps, then fine 2ms sweep around best
             double bestLatency = 0;
@@ -1423,6 +1576,8 @@ namespace UtkVrOverlay
                 if (wr.Length != 4 || wt.Length != 3 || mr.Length != 4 || mt.Length != 3) return false;
                 world = new SE3(new Quat(wr[0], wr[1], wr[2], wr[3]), new Vec3(wt[0], wt[1], wt[2]));
                 mount = new SE3(new Quat(mr[0], mr[1], mr[2], mr[3]), new Vec3(mt[0], mt[1], mt[2]));
+                // Older builds could save "no offset" after taking over from SpaceCalibrator: not a calibration.
+                if (world.T.Norm() < 0.003 && Quat.AngleDeg(world.R, Quat.Identity) < 0.1) return false;
                 return true;
             }
             catch { return false; }

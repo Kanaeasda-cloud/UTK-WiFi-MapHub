@@ -22,11 +22,14 @@
 4. **SteamVR Dashboard Overlay + 极致优化持续校准（VR 内直接操作，随 SteamVR 自启）** — [`src/overlay/UtkVrOverlay.cs`](src/overlay/UtkVrOverlay.cs) + [`src/overlay/SpaceCalEngine.cs`](src/overlay/SpaceCalEngine.cs)
    - **SteamVR 底部小图标 + 自启动**：注册 `.vrmanifest` 并开启 `SetApplicationAutoLaunch`，随 SteamVR 自动启停；戴着头显按菜单键直接点底部图标操作，含「持续校准」「无线图枢」「房间扫描」三个 VR 内标签页。
    - **高精度持续校准引擎**：采用 **Horn 4×4 闭式旋转初解 + 6×6 线性平移初解 + 12 自由度 Levenberg-Marquardt 非线性优化 + Cauchy 鲁棒 IRLS 抗离群 + 速度门限去无线延迟 + 64 视角多样性池 + 双速自适应 SLERP 平滑 + 丢追瞬时冻结**；通过原生命名管道（`\\.\pipe\OpenVRSpaceCalibratorDriver`）直接下发至 `OpenVR-SpaceCalibrator` 驱动。
+   - **一键持续校准**：自动识别固定在头显上的 UTK 并记住佩戴位置，头显回中后自动修正，UTK 挪位后自动重新学习。
+   - **一次校准**：目标可选左手柄、右手柄或头显。
    - **算法自测精度**（64 样本 + 15% 严重 25 cm / 15° 离群点）：世界平移误差 **1.24 mm**、旋转误差 **0.046°**、头显安装偏移误差 **0.07 mm**，单次求解 **< 0.8 ms**。
 5. **简洁易懂的 Windows 桌面原生控制面板（UTK Hub）** — [`src/hub/UtkHub.cs`](src/hub/UtkHub.cs) + [`src/hub/hub_server.py`](src/hub/hub_server.py)
    - 左侧实时显示在线设备、追踪状态、电量、**轻晃图标摇晃高亮定位**、单台闪灯/关机。
-   - 右侧 2 个清爽标签页：
-     - **地图管理与融合（默认页）**：一键拉取 → 融合 → 并发灌回（融合默认勾选并保留明确「关闭融合」按钮、未全就绪防呆拦截）、电脑地图库随时 Wi-Fi 灌图/备份、实时日志。
+   - 右侧 3 个清爽标签页：
+     - **空间校准（默认页）**：在桌面上操作与 VR 内相同的持续校准和一次校准（[`src/hub/SpaceCalPanel.cs`](src/hub/SpaceCalPanel.cs)），需要 SteamVR 和 OpenVR-SpaceCalibrator 驱动。
+     - **地图管理与融合**：一键拉取 → 融合 → 并发灌回（融合默认勾选并保留明确「关闭融合」按钮、未全就绪防呆拦截）、电脑地图库随时 Wi-Fi 灌图/备份、实时日志。
      - **重新扫描房间（次要页）**：换新房间时使用的 8 区语音引导建图（[`src/maptools/mapbuild_live.py`](src/maptools/mapbuild_live.py)）与点对点互传（[`src/maptools/mapsync.py`](src/maptools/mapsync.py)）。
 
 ---
@@ -66,13 +69,14 @@
 cd src\hub
 run.bat
 ```
-`run.bat` 会自动编译 `UtkHub.cs` 生成 `UTK-Hub.exe` 并启动本地面板（后台监听 `127.0.0.1:19010`，仅限本机访问）。
+`run.bat` 会自动编译 `UtkHub.cs` 和 `SpaceCalPanel.cs` 生成 `UTK-Hub.exe` 并启动本地面板（后台监听 `127.0.0.1:19010`，仅限本机访问）。
 
 ### 编译并注册 SteamVR Dashboard Overlay（底部小图标 + 自启动）
 ```bat
 cd src\overlay
 build_overlay.bat
 UtkVrOverlay.exe --selftest    :: 运行高精度持续校准算法自测
+test_calibration.bat           :: 用模拟数据测试完整校准流程（不需要 SteamVR）
 register_steamvr.bat           :: 注册到 SteamVR 仪表盘并开启随 SteamVR 自启动
 ```
 
