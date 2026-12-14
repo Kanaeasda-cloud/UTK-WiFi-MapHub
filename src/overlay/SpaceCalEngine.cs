@@ -1099,7 +1099,7 @@ namespace UtkVrOverlay
     // Thread-safe binary-exact Named Pipe client for OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)
     public class SpaceCalIpcClient : IDisposable
     {
-        const string PipeName = "OpenVRSpaceCalibratorDriver";
+        public string PipeName = "OpenVRSpaceCalibratorDriver";
         readonly object sync = new object();
         NamedPipeClientStream pipe;
         public bool Connected { get { lock (sync) { return pipe != null && pipe.IsConnected; } } }
@@ -1116,7 +1116,7 @@ namespace UtkVrOverlay
                 {
                     pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
                     pipe.Connect(200);
-                    byte[] req = new byte[80];
+                    byte[] req = new byte[8];                              // the type alone: no version reads more of it
                     BitConverter.GetBytes((int)1).CopyTo(req, 0);
                     pipe.Write(req, 0, req.Length);
                     pipe.Flush();
@@ -1141,6 +1141,10 @@ namespace UtkVrOverlay
             }
         }
 
+        // The driver reads a message of exactly the size of its own version. Version 3 (SpaceCalibrator 1.4-bd and 1.5) added "lerp" and
+        // "quash" at the end. Left out, it takes them from memory it never set, and "quash" hides the tracker 9001 m up in the sky.
+        public static int MessageSize(uint driverVersion) { return driverVersion >= 3 ? 88 : driverVersion == 2 ? 80 : 72; }
+
         public bool SetDeviceTransform(uint openVrId, bool enabled, SE3 transform, double scale = 1.0)
         {
             lock (sync)
@@ -1148,7 +1152,7 @@ namespace UtkVrOverlay
                 if (!EnsureConnected()) return false;
                 try
                 {
-                    byte[] req = new byte[80];
+                    byte[] req = new byte[88];                             // 80 lerp, 81 quash: both off
                     BitConverter.GetBytes((int)2).CopyTo(req, 0);          // RequestSetDeviceTransform
                     BitConverter.GetBytes(openVrId).CopyTo(req, 8);        // openVRID
                     req[12] = (byte)(enabled ? 1 : 0);                     // enabled
@@ -1164,7 +1168,7 @@ namespace UtkVrOverlay
                     BitConverter.GetBytes(transform.R.Z).CopyTo(req, 64);
                     BitConverter.GetBytes(scale).CopyTo(req, 72);
 
-                    pipe.Write(req, 0, req.Length);
+                    pipe.Write(req, 0, MessageSize(DriverVersion));
                     pipe.Flush();
                     byte[] resp = new byte[8];
                     int n = ReadExact(resp, 8);

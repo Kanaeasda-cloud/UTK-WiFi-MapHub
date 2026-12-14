@@ -89,6 +89,8 @@ namespace UtkVrOverlay
         PoseRelayState relayState;
         double lastRelayStart = -100, lastDriverLook = -100, waitingSince = -1;
         int leaving;
+        const double FarAway = 500;             // m: nobody plays there, but SpaceCalibrator's driver hides trackers at 9001 m
+        double hiddenSince = -1, lastUnhide = -100;
         bool warnedDouble;
         readonly HashSet<string> tracking = new HashSet<string>();
         readonly TrackedDevicePose_t[] poses = new TrackedDevicePose_t[OpenVR.k_unMaxTrackedDeviceCount];
@@ -445,7 +447,26 @@ namespace UtkVrOverlay
                 SE3? target = null;
                 if (tid != None && Valid(tid)) target = ToSE3(poses[tid].mDeviceToAbsoluteTracking);
                 var seen = new Dictionary<string, SE3>();
-                foreach (var kv in utkIds) if (tracking.Contains(kv.Key)) seen[kv.Key] = ToSE3(poses[kv.Value].mDeviceToAbsoluteTracking);
+                bool hidden = false;
+                foreach (var kv in utkIds)
+                {
+                    if (!tracking.Contains(kv.Key)) continue;
+                    SE3 p = ToSE3(poses[kv.Value].mDeviceToAbsoluteTracking);
+                    if (p.T.Norm() < FarAway) { seen[kv.Key] = p; continue; }
+                    hidden = true;
+                    if (now - lastUnhide > 0.5) driverCleared.Remove(kv.Value);     // ask its driver once more to let go of this one
+                }
+                if (!hidden) hiddenSince = -1;
+                else
+                {
+                    if (hiddenSince < 0) { hiddenSince = now; Log("a UTK is hidden far away (SpaceCalibrator driver), showing it again"); }
+                    if (now - lastUnhide > 0.5) { lastUnhide = now; lastDriverLook = -100; if (ViaRelay) ClearDriverLeftovers(now); }
+                    if (now - hiddenSince > 3.0)
+                    {
+                        hiddenSince = -1;
+                        Session.StopBecause("UTK 被 SpaceCalibrator 隐藏了，没法校准。请关闭 SpaceCalibrator，再重启 SteamVR");
+                    }
+                }
                 Session.Step(now, target, seen);
                 SpeakInstruction(now);
             }

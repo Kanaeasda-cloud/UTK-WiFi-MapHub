@@ -140,6 +140,33 @@ namespace UtkVrOverlay
             if (!ok) failed++;
         }
 
+        // SpaceCalibrator's driver reads messages into memory that still holds something. What we leave out, it makes up.
+        static void DriverMessage(uint version)
+        {
+            string name = "utk_caltest_" + System.Diagnostics.Process.GetCurrentProcess().Id + "_" + version;
+            int size = version >= 3 ? 88 : 80, got = 0; bool whole = false; var memory = new byte[size];
+            var server = new System.IO.Pipes.NamedPipeServerStream(name, System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Message);
+            var t = new System.Threading.Thread((System.Threading.ThreadStart)delegate
+            {
+                server.WaitForConnection();
+                for (int i = 0; i < 2; i++)
+                {
+                    for (int k = 0; k < size; k++) memory[k] = 0xCD;
+                    got = server.Read(memory, 0, size);
+                    whole = server.IsMessageComplete;
+                    var answer = new byte[8];
+                    BitConverter.GetBytes(memory[0] == 1 ? 1 : 2).CopyTo(answer, 0);
+                    BitConverter.GetBytes(version).CopyTo(answer, 4);
+                    server.Write(answer, 0, 8);
+                }
+            }) { IsBackground = true };
+            t.Start();
+            bool ok;
+            using (var ipc = new SpaceCalIpcClient { PipeName = name }) ok = ipc.SetDeviceTransform(5, false, SE3.Identity, 1.0);
+            t.Join(2000);
+            Check("SpaceCalibrator driver version " + version + " gets a whole message and hides nothing", ok && whole && got == size && (size == 80 || memory[80] == 0 && memory[81] == 0), got + " bytes");
+        }
+
         static int Main()
         {
             // 1. Another program's offset is in the driver; the headset tracker is found among three and calibrated
@@ -276,6 +303,7 @@ namespace UtkVrOverlay
             s.Run(1);
             Check("tracker falls off, then stop: the last good offset stays", t > 0 && s.ErrMm() < 60, "noticed after " + t.ToString("F1") + "s, " + left.ToString("F0") + " mm then, " + s.ErrMm().ToString("F0") + " mm after stopping");
 
+            foreach (uint v in new uint[] { 2, 3, 4 }) DriverMessage(v);
             Console.WriteLine(failed == 0 ? "ALL PASS" : failed + " FAILED");
             return failed == 0 ? 0 : 1;
         }
