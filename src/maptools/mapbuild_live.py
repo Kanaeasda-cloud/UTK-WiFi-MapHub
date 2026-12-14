@@ -62,8 +62,13 @@ HOLD_S = 0.10            # the swing must stay past the threshold this long
 ORDER = ["up", "down", "left", "right", "up", "down", "left", "right"]
 NAMES = {"up": "向上", "down": "向下", "left": "向左", "right": "向右"}
 AREA_DIRS = ["正前方", "右边", "后面", "左边"]
-TURN_DONE_DEG = 60.0     # turned this far from the previous front ...
-TURN_STILL_S = 1.0       # ... and held roughly still this long -> next area starts
+# Turning to the next area. The directions count from the very first front: counted from the last one, somebody who turned a
+# little too far once had to turn too far again, and the scan waited for ever.
+TURN_NEAR_DEG = 45.0     # this close to the direction wanted ...
+TURN_STILL_S = 0.7       # ... and held roughly still this long -> next area starts
+TURN_STILL_DEG = 10.0    # "roughly still": the hand moves by less than this in 0.4 s
+TURN_ANYWAY_S = 3.0      # clearly turned and held still this long: good enough as well
+TURN_HINT_S = 6.0
 
 
 def rot(q, v):
@@ -285,6 +290,7 @@ class Run:
         self.map_loads = 0
         self.map_created_t = 0.0
         self.lost_t = 0.0
+        self.first_front = 0.0
         self.map_mode_entered = bool(args.resume and not args.replay)
         self.pose_t = 0.0
         self.lost = False
@@ -395,6 +401,42 @@ class Run:
             self.out.say("一直没有恢复追踪，扫描停止。", interrupt=True)
             raise SystemExit("丢失追踪超过 1 分钟，扫描没有完成。请把灯打开，从房间中间重新扫描，动作慢一点，镜头不要对着白墙或天花板。")
 
+    def wait_turn(self, index: int, prev_front: float) -> bool:
+        """Until the tracker points at area index and is held still. False at the end of a replay."""
+        target = wrap(self.first_front - 90.0 * index)      # to the right the angle gets smaller
+        recent: list[tuple[float, float]] = []
+        still_since = None
+        last_hint = self.now
+        while True:
+            if not self.step():
+                return False
+            self.check_lost()
+            if not self.tracking() or self.lost:
+                recent, still_since = [], None
+                continue
+            az, el = camera_angles(self.q)
+            if abs(el) > 50.0:          # pointing up or down there is no direction to speak of
+                recent, still_since = [], None
+            elif not recent or self.pose_t > recent[-1][0]:
+                recent = [(t, a) for t, a in recent if self.pose_t - t <= 0.4] + [(self.pose_t, az)]
+                swing = [wrap(a - az) for _, a in recent]
+                if max(swing) - min(swing) > TURN_STILL_DEG:
+                    still_since = None
+                elif still_since is None:
+                    still_since = self.pose_t
+            off = wrap(az - target)     # > 0: further to the right
+            if still_since is not None:
+                held = self.pose_t - still_since
+                if abs(off) <= TURN_NEAR_DEG and held >= TURN_STILL_S:
+                    return True
+                if abs(wrap(az - prev_front)) >= 35.0 and held >= TURN_ANYWAY_S:
+                    return True
+            if self.now - last_hint > TURN_HINT_S:
+                last_hint = self.now
+                name = AREA_DIRS[index % 4]
+                self.out.say(f"再向右转一点，面向{name}，然后停住。" if off > TURN_NEAR_DEG else f"转多了，往左回一点，面向{name}，然后停住。" if off < -TURN_NEAR_DEG
+                             else "方向对了，拿稳不要动。", interrupt=True)
+
     def scan_area(self, index: int, first_low: bool, first_high: bool, prev_front: float | None) -> float:
         """Run one area; returns its front azimuth."""
         name = AREA_DIRS[index % 4]
@@ -402,26 +444,11 @@ class Run:
         if prev_front is not None:
             self.state["stage"] = "turn"
             self.out.say(f"这个方向完成。请向右转，面向{name}。", interrupt=True)
-            # Wait for the turn: far enough from the previous front and held still.
-            still_since = None
-            last_az = None
-            while True:
-                if not self.step():
-                    return prev_front
-                self.check_lost()
-                if not self.tracking():
-                    continue
-                az, _ = camera_angles(self.q)
-                turned = abs(wrap(az - prev_front))
-                moving = last_az is not None and abs(wrap(az - last_az)) > 2.0
-                last_az = az
-                if turned >= TURN_DONE_DEG and not moving:
-                    still_since = still_since or self.now
-                    if self.now - still_since >= TURN_STILL_S:
-                        break
-                else:
-                    still_since = None
+            if not self.wait_turn(index, prev_front):
+                return prev_front
         az0 = camera_angles(self.q)[0] if self.q else 0.0
+        if prev_front is None:
+            self.first_front = az0
         self.out.say(f"第{index + 1}区，面向{name}。先{NAMES[ORDER[0]]}摆。", interrupt=True)
         marks = 0
         self.state.update(stage="scan", marks=0, want=ORDER[0])

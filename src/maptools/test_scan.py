@@ -30,11 +30,12 @@ class Clock:
 class Tracker:
     """Follows the instructions; gaps: {command: (seconds without poses, seconds until it tracks again)}."""
 
-    def __init__(self, clock, gaps, located=True, hiccup=0.0, off_after="", lost_in_scan=False, says_created=True):
+    def __init__(self, clock, gaps, located=True, hiccup=0.0, off_after="", lost_in_scan=False, says_created=True, overshoot=0.0, needs_hint=False):
         self.c, self.gaps, self.hiccup, self.off_after, self.lost_in_scan, self.says = clock, gaps, hiccup, off_after, lost_in_scan, says_created
         self.status, self.silent_until, self.good_at, self.msgs, self.next = 2 if located else 3, 0.0, None, [], clock.t
         self.base, self.sent, self.off, self.run = 0.0, [], False, None
         self.fh = self
+        self.overshoot, self.needs_hint = overshoot, needs_hint
 
     def close(self):
         pass
@@ -72,7 +73,10 @@ class Tracker:
         if self.off or getattr(self, "silent_from", now + 1) <= now < self.silent_until or now < self.next:
             return out
         self.next = now + .0625
-        base = (st["area"] if st["area"] > 0 else 0) * 90.0
+        # To the right the angle gets smaller. The turn is too far (overshoot), or ends short until the scan says so (needs_hint)
+        base = -90.0 * max(st["area"], 0) - (self.overshoot if st["area"] % 4 == 2 else 0)
+        if self.needs_hint and st["stage"] == "turn" and "再向右转一点" not in st["text"]:
+            base += 60.0
         az, el = {"up": (0, 60), "down": (0, -60), "left": (75, 0), "right": (-75, 0)}.get(st["want"] if st["stage"] == "scan" else "", (0, 0))
         out.append((now, "pose", (self.status, (m.wrap(base + az), el, 0, 0), (0.0, 0.0, 0.0))))
         return out
@@ -106,6 +110,8 @@ play("slow tracker (20 s)", "ok", {"ATM20": (20, 10)})
 play("new room: not located at the start", "ok", located=False)
 play("no message about the new map", "ok", says_created=False)
 play("WiFi away for 5 s in the scan", "ok", hiccup=5.0)
+play("turned too far to the back (the left side then never came)", "ok", overshoot=35.0)
+play("turns too little until told", "ok", needs_hint=True)
 play("switched off in the scan", "掉线", off_after="pMS_ILA")
 play("switched off when the map starts", "掉线", off_after="ATM20")
 play("never tracks again", "2 分钟内没有建立新地图", {"ATM20": (3, 500)})
