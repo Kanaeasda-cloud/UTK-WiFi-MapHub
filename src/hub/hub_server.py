@@ -400,6 +400,11 @@ def _candidate_bridge_keys() -> list[str]:
 
 
 def bridge(method: str, path: str, body: dict | None = None, timeout: float = 3.0):
+    # Windows tries a closed port for two seconds, longer than the desktop program waits for an answer
+    try:
+        socket.create_connection(("127.0.0.1", 19006), timeout=0.3).close()
+    except OSError as exc:
+        return 0, {"ok": False, "error": f"bridge not reachable: {exc}"}
     payload = None if body is None else json.dumps(body).encode("utf-8")
     last = (0, {"ok": False, "error": "bridge not reachable"})
     for key in _candidate_bridge_keys():
@@ -1536,6 +1541,10 @@ class Handler(BaseHTTPRequestHandler):
             code, res = bridge("POST", f"/trackers/{body.get('target', '')}/identify", {"repeat": 3})
             self._json(200 if code == 200 else 400, res)
         elif self.path == "/api/service/start":
+            if not APP.is_file():
+                self._json(200, {"ok": False, "error": "没有找到 WiFi 桥接程序。请下载 github.com/citrand/Vive_Ultimate_tracker_Wifi_Solution，"
+                                 f"把文件夹改名为 05-Bridge-Driver，放到 {ROOT} 里，运行一次其中的 app\\start.cmd，再重新打开 UTK Hub。"})
+                return
             run_app("StartService")
             self._json(200, {"ok": True})
         elif self.path == "/api/service/stop":

@@ -57,6 +57,33 @@
 
 ---
 
+## 用压缩包安装（不用编译）
+
+1. 装 **[Python 3.10 或更新版本](https://www.python.org/downloads/)**，安装时勾选 **Add python.exe to PATH**；装好 **SteamVR**。
+2. 从 [Releases](https://github.com/Kanaeasda-cloud/UTK-WiFi-MapHub/releases) 下载压缩包，**完整解压**到纯英文的短路径，例如 `C:\UTK`。不要在压缩包里直接运行，也不要只拿出 `UTK-Hub.exe`。
+3. 下载 [Wi-Fi 桥接项目](https://github.com/citrand/Vive_Ultimate_tracker_Wifi_Solution)（本压缩包不含它），把文件夹改名为 `05-Bridge-Driver`，和 `01-UTK-Hub` 放在一起，然后运行一次其中的 `app\start.cmd` 安装 SteamVR 驱动。
+   ```text
+   C:\UTK
+   ├── 01-UTK-Hub
+   ├── 02-MapTools
+   └── 05-Bridge-Driver
+   ```
+4. 第一次使用的 UTK 要用 USB 切到 Wi-Fi-only 模式，需要 [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)（`adb`），解压后加入 PATH，再点 UTK Hub 右上角的「USB 配置」。
+5. 双击 `01-UTK-Hub\UTK-Hub.exe`，点「启动服务」。不需要安装 SpaceCalibrator。
+
+> 房间扫描和往 UTK 传图需要桥接服务提供 `POST /trackers/<ip>/raw` 接口（见下方前置依赖第 2 条）。没有这个接口时这两项不可用，连接和校准不受影响。
+
+**打不开或连不上？**
+
+| 看到的提示 | 原因和办法 |
+|---|---|
+| 没有找到 Python / 一直「后台启动中…」/ 后台没有响应 | 没装 Python 或版本太旧。按第 1 步安装，再点「启动服务」重试（v1.3.2 及更早要重新打开程序） |
+| 程序文件不完整 | 压缩包没有完整解压，见第 2 步 |
+| 没有找到 WiFi 桥接程序 | 见第 3 步，文件夹名要完全一致，放好后重新打开程序 |
+| 后台启动后就退出了 | 在 `01-UTK-Hub` 里打开终端运行 `python -I hub_server.py`，把显示的内容发到 Issues |
+
+---
+
 ## 环境要求与快速开始
 
 ### 前置依赖（请自行从官方/上游获取）

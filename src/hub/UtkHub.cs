@@ -1,4 +1,4 @@
-﻿// UTK Hub: native Windows front end for the local UTK Hub backend (hub_server.py, 127.0.0.1:19010).
+// UTK Hub: native Windows front end for the local UTK Hub backend (hub_server.py, 127.0.0.1:19010).
 // Build: csc /target:winexe /codepage:65001 /r:System.Web.Extensions.dll /out:UTK-Hub.exe UtkHub.cs
 using System;
 using System.Collections;
@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -1132,6 +1133,9 @@ namespace UtkHub
         readonly ListView transferList = new ListView();
         readonly List<string> targetIps = new List<string>();
         Process backend;
+        volatile string backendLastLine = "";
+        string backendError = "";
+        bool needPython, backendProblemShown;
         volatile bool closing;
         MapSyncDialog syncDialog;
         bool serviceRunning, serviceBusy, mapSyncActive, pcMapActive, roomActive, roomStarting, calibrationReady, mapDistributionReady;
@@ -1192,7 +1196,13 @@ namespace UtkHub
                 }
                 else
                 {
-                    PostAsync("/api/service/start", null, null);
+                    if (BackendProblem().Length > 0)
+                    {
+                        backendProblemShown = false;        // try again; Apply tells if it fails once more
+                        EnsureBackend();
+                        return;
+                    }
+                    PostAsync("/api/service/start", null, "启动失败");
                 }
             };
             btnOffAll.Click += delegate
@@ -1918,7 +1928,7 @@ namespace UtkHub
                 }
                 catch (Exception ex)
                 {
-                    BeginInvoke((Action)delegate { MessageBox.Show(this, "后台没有响应：" + ex.Message, "UTK Hub"); });
+                    BeginInvoke((Action)delegate { if (BackendProblem().Length > 0) ShowBackendProblem(); else MessageBox.Show(this, "后台没有响应：" + ex.Message, "UTK Hub"); });
                 }
             });
         }
@@ -1990,32 +2000,102 @@ namespace UtkHub
             catch { }
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             string script = Path.Combine(dir, "hub_server.py");
-            if (!File.Exists(script)) { svcText.Text = "找不到 hub_server.py（要和 UTK-Hub.exe 放在同一个文件夹）"; return; }
+            backend = null;
+            backendError = "";
+            needPython = false;
+            if (!File.Exists(script) || !Directory.Exists(Path.Combine(dir, "..", "02-MapTools")) && !Directory.Exists(Path.Combine(dir, "..", "maptools")))
+            {
+                backendError = "程序文件不完整。请把压缩包完整解压后再运行，不要只拿出 UTK-Hub.exe。";
+                return;
+            }
             // Fresh PATH from the registry, so a Python/adb installed after login is found.
             string freshPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine) + ";" +
                                Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User);
-            string python = null;
-            foreach (var p in freshPath.Split(';'))
+            string old;
+            string python = FindPython(freshPath, out old);
+            if (python == null)
+            {
+                needPython = true;
+                backendError = old.Length > 0 ? "Python 版本太旧（" + old + "），需要 3.10 或更新版本。"
+                    : "没有找到 Python，后台无法启动。请安装 Python 3.10 或更新版本。";
+                return;
+            }
+            var psi = new ProcessStartInfo(python, "-I \"" + script + "\"");
+            psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.WorkingDirectory = dir;
+            psi.RedirectStandardError = true; psi.StandardErrorEncoding = Encoding.UTF8;
+            psi.EnvironmentVariables["PATH"] = freshPath;
+            psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            try
+            {
+                var p = new Process { StartInfo = psi };
+                p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { if (e.Data != null && e.Data.Trim(' ', '-').Length > 0) backendLastLine = e.Data.Trim(); };
+                backendLastLine = "";
+                p.Start();
+                p.BeginErrorReadLine();
+                backend = p;
+            }
+            catch (Exception ex) { backendError = "后台无法启动：" + ex.Message; }
+        }
+
+        // Python 3.10 or newer: from PATH, from the usual folders, at last the one of the Microsoft Store.
+        // old: the version of one that cannot be used.
+        static string FindPython(string path, out string old)
+        {
+            var found = new List<string>(); var store = new List<string>();
+            foreach (var p in path.Split(';'))
             {
                 try
                 {
                     if (p.Trim().Length == 0) continue;
-                    string c = Path.Combine(Environment.ExpandEnvironmentVariables(p.Trim()), "python.exe");
-                    if (File.Exists(c) && !c.ToLowerInvariant().Contains("windowsapps")) { python = c; break; }
+                    string c = Path.Combine(Environment.ExpandEnvironmentVariables(p.Trim().Trim('"')), "python.exe");
+                    if (File.Exists(c)) (c.ToLowerInvariant().Contains("windowsapps") ? store : found).Add(c);
                 }
                 catch { }
             }
-            if (python == null)
+            string[] roots = {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\Python"),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetEnvironmentVariable("ProgramW6432"), @"C:\" };
+            foreach (var r in roots)
+                try { if (!string.IsNullOrEmpty(r)) foreach (var d in Directory.GetDirectories(r, "Python3*")) if (File.Exists(Path.Combine(d, "python.exe"))) found.Add(Path.Combine(d, "python.exe")); } catch { }
+            old = "";
+            foreach (var c in found.Concat(store).Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                string c = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\Python\Python314\python.exe");
-                if (File.Exists(c)) python = c;
+                try
+                {
+                    var psi = new ProcessStartInfo(c, "-I -c \"import sys;print('%d.%d'%sys.version_info[:2])\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+                    using (var p = Process.Start(psi))
+                    {
+                        if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } continue; }
+                        Version v;
+                        if (p.ExitCode != 0 || !Version.TryParse(p.StandardOutput.ReadToEnd().Trim(), out v)) continue;     // the Store's placeholder ends here
+                        if (v >= new Version(3, 10)) return c;
+                        old = v.ToString();
+                    }
+                }
+                catch { }
             }
-            if (python == null) { svcText.Text = "找不到 Python，后台无法启动"; return; }
-            var psi = new ProcessStartInfo(python, "-I \"" + script + "\"");
-            psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.WorkingDirectory = dir;
-            psi.EnvironmentVariables["PATH"] = freshPath;
-            try { backend = Process.Start(psi); }
-            catch (Exception ex) { svcText.Text = "无法启动后台（需要 Python）：" + ex.Message; }
+            return null;
+        }
+
+        // Why does the backend not answer? "" while it is still starting
+        string BackendProblem()
+        {
+            if (backendError.Length == 0 && backend != null && backend.HasExited)
+            {
+                // What it said last explains a failed start, not an end in the middle of the work
+                bool atOnce = (backend.ExitTime - backend.StartTime).TotalSeconds < 10;
+                backendError = atOnce ? "后台启动后就退出了：" + (backendLastLine.Length > 0 ? backendLastLine : "代码 " + backend.ExitCode)
+                    : "后台意外退出了（代码 " + backend.ExitCode + "）。点右上角的“启动服务”可以重新启动它。";
+            }
+            return backendError;
+        }
+
+        void ShowBackendProblem()
+        {
+            if (!needPython) { MessageBox.Show(this, BackendProblem(), "UTK Hub", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            if (MessageBox.Show(this, backendError + "\n\n安装时请勾选 “Add python.exe to PATH”。装好后点右上角的“启动服务”重试。\n\n现在打开 Python 下载页吗？",
+                "UTK Hub", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK)
+                try { Process.Start("https://www.python.org/downloads/"); } catch { }
         }
 
         void PollLoop()
@@ -2035,7 +2115,10 @@ namespace UtkHub
             RefreshVrOverlayStatus();
             if (dev == null)
             {
-                svcDot.BackColor = Theme.Dim; svcText.Text = "后台启动中…";
+                string why = BackendProblem();
+                svcDot.BackColor = why.Length > 0 ? Theme.Bad : Theme.Dim;
+                svcText.Text = needPython ? "没有可用的 Python，点“启动服务”重试" : why.Length > 0 ? "后台没有启动，点“启动服务”重试" : "后台启动中…";
+                if (why.Length > 0 && !backendProblemShown) { backendProblemShown = true; ShowBackendProblem(); }
                 return;
             }
             bool service = Api.Bool(dev, "service"), debug = Api.Bool(dev, "debug");
