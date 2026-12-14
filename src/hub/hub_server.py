@@ -48,7 +48,7 @@ APP = BRIDGE / "app" / "UTK-WiFiOnly-App.ps1"
 BRIDGE_API = "http://127.0.0.1:19006"
 PORT = 19010
 API_VERSION = 6
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 NO_MAPS = "传图和房间扫描还没有开启。请打开“新手向导”，点“开启传图和房间扫描”。连接、拉图备份和校准不受影响。"
 EXTENSION = HERE / "bridge_ext" / "utkhub_ext.py"
 MAP_BACKUP_ROOT = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "Map Backups"
@@ -650,6 +650,9 @@ class PoseOutput:
             self._write(enabled=False)
             return []
         config.update(pose_forward_serial_route=f"127.0.0.1:{self.LISTEN}", pose_forward_format="binary")
+        # The bridge's default ("paced") holds some poses back for a timer; when the WiFi jitters, they come out up to 20 ms late and
+        # after newer ones (17-27 % of them in our test), and the tracker jumps back and forth. Sent at once they keep their order.
+        config.setdefault("forward_burst_mode", "all")
         ours = config_dir / "server.utkhub.json"
         ours.write_text(json.dumps(config, indent=2), encoding="utf-8")
         return ["-Config", str(ours)]
