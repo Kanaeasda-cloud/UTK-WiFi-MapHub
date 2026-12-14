@@ -244,6 +244,7 @@ namespace UtkVrOverlay
                 : !waiting || now - waitingSince < 5.0 ? ""
                 : ViaRelay ? "内置校准没有响应，请在电脑上重启 WiFi 服务"
                 : wifi.Count == 0 ? "用接收器的 UTK 需要 SpaceCalibrator 驱动，现在连不上它"
+                : relayCfg.Enabled ? "内置校准没有收到 UTK 的数据，请在电脑的 UTK Hub 里停止服务，再重新启动"
                 : "连不上 SpaceCalibrator 驱动。没有装它的话，请在电脑上的 UTK Hub 里改用内置校准";
 
             if (autoStartPending && !Session.Active && utkIds.Count > 0 && hmdTracking)

@@ -163,6 +163,8 @@ namespace UtkHub
             ShowState();
         }
 
+        public Dictionary<string, object> State { get { return state; } }
+
         public void Start() { new Thread(PollLoop) { IsBackground = true }.Start(); }
 
         public void SetOutput(Dictionary<string, object> o, bool serviceRuns, bool changing)

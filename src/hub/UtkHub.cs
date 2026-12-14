@@ -1100,8 +1100,9 @@ namespace UtkHub
         readonly Label svcText = new Label();
         readonly Panel svcDot = new Panel();
         readonly Button btnSvcToggle, btnOffAll, btnMb, btnMbCancel, btnSync, btnUsb;
-        readonly FluentPivotButton tabCalBtn, tabMapBtn, tabScanBtn;
+        readonly FluentPivotButton tabGuideBtn, tabCalBtn, tabMapBtn, tabScanBtn;
         readonly SpaceCalPanel calPanel = new SpaceCalPanel();
+        readonly GuidePanel guidePanel = new GuidePanel();
         readonly Panel mapHubPanel = new Panel();
         readonly TableLayoutPanel scanPanel = new TableLayoutPanel();
         readonly FluentToggleSwitch chkFusion = new FluentToggleSwitch();
@@ -1249,13 +1250,15 @@ namespace UtkHub
             tabBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             tabBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             var tabLeft = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, BackColor = Theme.Panel };
+            tabGuideBtn = new FluentPivotButton("新手向导");
+            tabGuideBtn.Margin = new Padding(0, 0, 12, 0);
             tabCalBtn = new FluentPivotButton("空间校准");
             tabCalBtn.Margin = new Padding(0, 0, 12, 0);
             tabMapBtn = new FluentPivotButton("地图管理");
             tabScanBtn = new FluentPivotButton("房间扫描");
             tabMapBtn.Margin = new Padding(0, 0, 12, 0);
             tabScanBtn.Margin = new Padding(0, 0, 0, 0);
-            tabLeft.Controls.AddRange(new Control[] { tabCalBtn, tabMapBtn, tabScanBtn });
+            tabLeft.Controls.AddRange(new Control[] { tabGuideBtn, tabCalBtn, tabMapBtn, tabScanBtn });
 
             btnSync = Theme.MakeButton("点对点互传", Theme.Surface);
             btnSync.Font = Theme.Small;
@@ -1634,13 +1637,21 @@ namespace UtkHub
             calPanel.FindOverlay = FindVrOverlayExe;
             calPanel.AutoStartEnabled = delegate { if (!chkVrAutoLaunch.Checked) chkVrAutoLaunch.Checked = true; ToggleVrAutoLaunch(); };
             tabBody.Controls.Add(calPanel);
+            guidePanel.Dock = DockStyle.Fill;
+            guidePanel.Calibration = delegate { return calPanel.State; };
+            guidePanel.OpenTab = SwitchRightTab;
+            guidePanel.OpenUsb = delegate { btnUsb.PerformClick(); };
+            guidePanel.StartService = delegate { if (!serviceRunning && btnSvcToggle.Enabled) btnSvcToggle.PerformClick(); };
+            guidePanel.RetryBackend = delegate { backendProblemShown = false; EnsureBackend(); };
+            tabBody.Controls.Add(guidePanel);
             rightHost.Controls.Add(tabBar, 0, 0);
             rightHost.Controls.Add(tabBody, 0, 1);
 
-            tabCalBtn.Click += delegate { SwitchRightTab(0); };
-            tabMapBtn.Click += delegate { SwitchRightTab(1); };
-            tabScanBtn.Click += delegate { SwitchRightTab(2); };
-            SwitchRightTab(0);
+            tabGuideBtn.Click += delegate { SwitchRightTab(0); };
+            tabCalBtn.Click += delegate { SwitchRightTab(1); };
+            tabMapBtn.Click += delegate { SwitchRightTab(2); };
+            tabScanBtn.Click += delegate { SwitchRightTab(3); };
+            SwitchRightTab(SetUpBefore() ? 1 : 0);
 
             var split = new TableLayoutPanel();
             split.Dock = DockStyle.Fill; split.ColumnCount = 2; split.RowCount = 1;
@@ -1662,6 +1673,7 @@ namespace UtkHub
                 EnsureBackend();
                 new Thread(PollLoop) { IsBackground = true }.Start();
                 calPanel.Start();
+                guidePanel.Start();
             };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
@@ -1677,15 +1689,28 @@ namespace UtkHub
             };
         }
 
-        void SwitchRightTab(int tab)     // 0 calibration, 1 maps, 2 room scan
+        // Who has finished the guide or calibrated before starts on the calibration page
+        static bool SetUpBefore()
         {
-            calPanel.Visible = tab == 0;
-            mapHubPanel.Visible = tab == 1;
-            scanPanel.Visible = tab == 2;
-            tabCalBtn.Active = tab == 0;
-            tabMapBtn.Active = tab == 1;
-            tabScanBtn.Active = tab == 2;
-            btnSync.Visible = tab != 0;
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UTK Hub"), setup = Path.Combine(dir, "setup.json");
+                return File.Exists(Path.Combine(dir, "space_cal_profile.json")) || File.Exists(setup) && File.ReadAllText(setup).Contains("\"done\": true");
+            }
+            catch { return false; }
+        }
+
+        void SwitchRightTab(int tab)     // 0 guide, 1 calibration, 2 maps, 3 room scan
+        {
+            guidePanel.Visible = tab == 0;
+            calPanel.Visible = tab == 1;
+            mapHubPanel.Visible = tab == 2;
+            scanPanel.Visible = tab == 3;
+            tabGuideBtn.Active = tab == 0;
+            tabCalBtn.Active = tab == 1;
+            tabMapBtn.Active = tab == 2;
+            tabScanBtn.Active = tab == 3;
+            btnSync.Visible = tab >= 2;
         }
 
         string FindVrOverlayExe()
@@ -1928,7 +1953,7 @@ namespace UtkHub
                 }
                 catch (Exception ex)
                 {
-                    BeginInvoke((Action)delegate { if (BackendProblem().Length > 0) ShowBackendProblem(); else MessageBox.Show(this, "后台没有响应：" + ex.Message, "UTK Hub"); });
+                    BeginInvoke((Action)delegate { if (BackendProblem().Length > 0) SwitchRightTab(0); else MessageBox.Show(this, "后台没有响应：" + ex.Message, "UTK Hub"); });
                 }
             });
         }
@@ -1983,7 +2008,7 @@ namespace UtkHub
             try
             {
                 var dev = Api.Get("/api/devices", 800);
-                if (dev != null && Api.Int(dev, "apiVersion", 0) >= 4) return;
+                if (dev != null && Api.Int(dev, "apiVersion", 0) >= 6) return;
                 // Stale older hub_server.py is occupying 19010 -> ask it to shut down & kill any lingering hub_server.py
                 try { Api.Post("/api/shutdown", null, 500); } catch { }
                 try
@@ -2090,14 +2115,6 @@ namespace UtkHub
             return backendError;
         }
 
-        void ShowBackendProblem()
-        {
-            if (!needPython) { MessageBox.Show(this, BackendProblem(), "UTK Hub", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-            if (MessageBox.Show(this, backendError + "\n\n安装时请勾选 “Add python.exe to PATH”。装好后点右上角的“启动服务”重试。\n\n现在打开 Python 下载页吗？",
-                "UTK Hub", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK)
-                try { Process.Start("https://www.python.org/downloads/"); } catch { }
-        }
-
         void PollLoop()
         {
             while (!closing)
@@ -2118,12 +2135,15 @@ namespace UtkHub
                 string why = BackendProblem();
                 svcDot.BackColor = why.Length > 0 ? Theme.Bad : Theme.Dim;
                 svcText.Text = needPython ? "没有可用的 Python，点“启动服务”重试" : why.Length > 0 ? "后台没有启动，点“启动服务”重试" : "后台启动中…";
-                if (why.Length > 0 && !backendProblemShown) { backendProblemShown = true; ShowBackendProblem(); }
+                guidePanel.SetBackend(why, needPython);
+                if (why.Length > 0 && !backendProblemShown) { backendProblemShown = true; SwitchRightTab(0); }       // the guide says what helps
                 return;
             }
+            guidePanel.SetBackend("", false);
             bool service = Api.Bool(dev, "service"), debug = Api.Bool(dev, "debug");
             serviceRunning = service;
-            calibrationReady = service && debug;
+            bool maps = Api.Bool(dev, "mapsSupported");        // false with the original bridge: no map transfer, no room scan
+            calibrationReady = service && debug && maps;
             mapDistributionReady = Api.Bool(dev, "mapSyncReady");
             object svcJobVal;
             var svcJob = dev.TryGetValue("serviceJob", out svcJobVal) ? svcJobVal as Dictionary<string, object> : null;
@@ -2131,10 +2151,11 @@ namespace UtkHub
             if (mb != null) roomActive = Api.Bool(mb, "active");
             object outVal;
             calPanel.SetOutput(dev.TryGetValue("poseOutput", out outVal) ? outVal as Dictionary<string, object> : null, service, serviceBusy);
-            svcDot.BackColor = !service ? Theme.Bad : mapDistributionReady ? Theme.Ok : Theme.Warn;
+            svcDot.BackColor = !service ? Theme.Bad : mapDistributionReady || !maps ? Theme.Ok : Theme.Warn;
             string nextSvcText = serviceBusy ? "服务切换中…"
                 : !service ? "服务未运行"
-                : !debug ? "服务未开启调试模式"
+                : !maps ? "服务运行中（传图未开启）"
+                : !debug ? "服务需要重启才能传图"
                 : !mapDistributionReady ? "服务未支持传图（请重启服务）"
                 : "服务运行中";
             if (svcText.Text != nextSvcText) svcText.Text = nextSvcText;

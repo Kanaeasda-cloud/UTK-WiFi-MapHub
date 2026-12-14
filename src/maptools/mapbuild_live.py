@@ -44,7 +44,7 @@ BRIDGE = (
     if _BUNDLED_BRIDGE.is_dir()
     else _LOCAL_BRIDGE
     if _LOCAL_BRIDGE.is_dir()
-    else Path(r"C:\vutw\citrand\Vive_Ultimate_tracker_Wifi_Solution-HEAD")
+    else _BUNDLED_BRIDGE        # where 新手向导 puts it
 )
 API = "http://127.0.0.1:19006"
 RUNS = Path(__file__).resolve().parent.parent / "runs"

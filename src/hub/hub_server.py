@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,17 +35,22 @@ ROOT = HERE.parent
 MAPTOOLS = (ROOT / "maptools") if (ROOT / "maptools").is_dir() else (ROOT / "02-MapTools")
 sys.path.insert(0, str(MAPTOOLS))
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(HERE))
 import mapbuild_live  # noqa: E402
 from mapsync import LanMapSync  # noqa: E402
 import pc_map_merger  # noqa: E402
 import pc_map_puller  # noqa: E402
 import pc_map_server  # noqa: E402
+import setup_guide  # noqa: E402
 
 BRIDGE = mapbuild_live.BRIDGE
 APP = BRIDGE / "app" / "UTK-WiFiOnly-App.ps1"
 BRIDGE_API = "http://127.0.0.1:19006"
 PORT = 19010
-API_VERSION = 4
+API_VERSION = 6
+VERSION = "1.4.0"
+NO_MAPS = "传图和房间扫描还没有开启。请打开“新手向导”，点“开启传图和房间扫描”。连接、拉图备份和校准不受影响。"
+EXTENSION = HERE / "bridge_ext" / "utkhub_ext.py"
 MAP_BACKUP_ROOT = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "Map Backups"
 FUSED_MAP_DIR = MAP_BACKUP_ROOT / "01-融合地图"
 PULLED_MAP_DIR = MAP_BACKUP_ROOT / "02-单台拉取"
@@ -53,7 +59,8 @@ _lock = threading.Lock()
 _room = None
 _map_sync: LanMapSync | None = None
 _pc_map_job: "PcMapJob | None" = None
-_service_job = {"busy": False, "last": ""}
+_service_job = {"busy": False, "last": "", "error": ""}
+setup_memory = setup_guide.Memory(Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "setup.json")
 _usb_lock = threading.Lock()
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -126,7 +133,7 @@ def usb_status() -> dict:
     adb = find_adb()
     if not adb:
         return {"ok": False, "adbFound": False, "lanIp": ips[0] if ips else "", "lanIps": ips, "device": None,
-                "error": "未找到 adb.exe（请确认 platform-tools 目录完整）。"}
+                "error": "还没有安装 USB 工具（adb）。请关闭这个窗口，按“新手向导”里的步骤安装。"}
     try:
         rc, out, err = _run_adb(adb, ["devices"], timeout=8.0)
     except Exception as exc:  # noqa: BLE001
@@ -141,7 +148,9 @@ def usb_status() -> dict:
         if len(parts) >= 2 and parts[1] == "device":
             serials.append(parts[0])
     if not serials:
-        return {"ok": True, "adbFound": True, "lanIp": ips[0] if ips else "", "lanIps": ips, "device": None}
+        other = any(len(line.split()) >= 2 for line in out.splitlines()[1:])
+        return {"ok": True, "adbFound": True, "lanIp": ips[0] if ips else "", "lanIps": ips, "device": None,
+                "error": "UTK 已经接上，但是还不能通信。请拔下来等 5 秒再插，或者换一个 USB 口。" if other else ""}
     serial = serials[0]
     keys = [
         "horusd.rom.version",
@@ -257,6 +266,7 @@ def usb_apply_wifi(body: dict) -> dict:
         if check.get("CHECK_MODE") != "1" or check.get("CHECK_IP") != server_ip:
             return {"ok": False, "error": f"写入校验未通过（mode={check.get('CHECK_MODE')} ip={check.get('CHECK_IP')}）。"}
         used_ssid = check.get("CHECK_SSID") or ssid or existing_ssid
+        setup_memory.note(written=True, pcIp=server_ip)
         return {
             "ok": True,
             "message": f"写入成功！{serial} 已切为 WiFi 模式（WiFi: {used_ssid} → 电脑: {server_ip}）。现在可拔掉 USB 线。",
@@ -490,8 +500,9 @@ def devices() -> dict:
         })
     rows.sort(key=lambda r: r["serial"] or r["ip"] or "")
     return {
-        "service": True, "debug": bool(status.get("debug_log")), "devices": rows,
-        "mapSyncReady": bool(status.get("map_sync_host_override") and status.get("debug_log")),
+        "service": True, "debug": bool(status.get("debug_log") or status.get("utkhub_ext")), "devices": rows,
+        "mapSyncReady": bool(status.get("map_sync_host_override") and (status.get("debug_log") or status.get("utkhub_ext"))),
+        "mapsSupported": bridge_takes_map_commands(),
         "apiVersion": API_VERSION, "poseOutput": pose_output.state(status),
     }
 
@@ -507,6 +518,7 @@ class PoseOutput:
     """
 
     LISTEN = 5567
+    NEW_DRIVER = "SteamVR 驱动刚注册，重启一次服务后可用"
 
     def __init__(self, data_dir: Path | None = None, bridge_dir: Path | None = None, openvr_paths: Path | None = None):
         local = Path(os.environ.get("LOCALAPPDATA", str(ROOT)))
@@ -624,7 +636,7 @@ class PoseOutput:
         else:
             port, predicts = self.driver_settings() or (None, False)
             if port is None:
-                self.problem = "SteamVR 驱动刚注册，重启一次服务后可用"
+                self.problem = self.NEW_DRIVER
         if port is not None and port == self.LISTEN:
             port, self.problem = None, f"SteamVR 驱动占用了端口 {self.LISTEN}"
         if port is not None:
@@ -642,9 +654,14 @@ class PoseOutput:
         ours.write_text(json.dumps(config, indent=2), encoding="utf-8")
         return ["-Config", str(ours)]
 
+    def waits_for_driver(self) -> bool:
+        """The service was started without the relay only because its driver was not registered, and now it is."""
+        return self.mode == "relay" and self.problem == self.NEW_DRIVER and self.driver_settings() is not None
+
     def state(self, bridge_status: dict) -> dict:
         route = str((bridge_status.get("pose_forward") or {}).get("serial_route") or "")
-        active = route.endswith(f":{self.LISTEN}")
+        json_poses = (bridge_status.get("pose_forward") or {}).get("format") == "json"
+        active = route.endswith(f":{self.LISTEN}") and not json_poses
         mode = self.mode
         return {"mode": mode, "active": active, "pending": (mode == "relay") != active, "problem": self.problem}
 
@@ -665,6 +682,107 @@ class PoseOutput:
 pose_output = PoseOutput()
 
 
+def bridge_takes_map_commands() -> bool:
+    """Map transfers and room scans need the /raw interface: our extension (bridge_ext) or a bridge that has its own."""
+    return setup_guide.bridge_kind(BRIDGE) in ("extension", "custom")
+
+
+def service_python() -> str:
+    """The Python the bridge will use: its own choice, or ours when it would not find one."""
+    bundled = Path.home() / ".cache" / "codex-runtimes" / "codex-primary-runtime" / "dependencies" / "python" / "python.exe"
+    if bundled.is_file():
+        return str(bundled)
+    found = shutil.which("python")
+    return found if found and "windowsapps" not in found.lower() else sys.executable
+
+
+def python_argument() -> list[str]:
+    return ["-Python", sys.executable] if service_python() == sys.executable else []
+
+
+_firewall = {"at": 0.0, "state": (None, False)}
+
+
+def guide_facts(seen: dict) -> dict:
+    """seen: what the desktop program knows about SteamVR (see GuidePanel.cs)."""
+    now = devices()
+    rows = now["devices"]
+    online = [d for d in rows if d["track"] != "nodata"]
+    tracking = [d for d in online if d["positionValid"]]
+    ips = detect_lan_ips()
+    if online:
+        setup_memory.note(everOnline=True, pcIp=_detect_bridge_ip_for(online[0]["ip"]))
+    if tracking:
+        setup_memory.note(everTracked=True)
+    memory = setup_memory.read()
+    if time.time() - _firewall["at"] > 4:
+        try:
+            _firewall["state"] = setup_guide.firewall_state(setup_guide.read_firewall_rules(), service_python())
+        except OSError:
+            _firewall["state"] = (None, False)
+        _firewall["at"] = time.time()
+    has_bridge, has_adb = APP.is_file(), find_adb() is not None
+    zip_bridge = None if has_bridge else setup_guide.find_download(setup_guide.BRIDGE_MARKS, ("*[Uu]ltimate*[Ww]ifi*.zip",))
+    zip_adb = None if has_adb else setup_guide.find_download(setup_guide.ADB_MARKS, ("*platform-tools*.zip",))
+    return {
+        "bridge": has_bridge, "bridgeKind": setup_guide.bridge_kind(BRIDGE), "skipMaps": bool(memory.get("skipMaps")),
+        "bridgeSource": str(zip_bridge or ""), "adb": has_adb, "adbSource": str(zip_adb or ""),
+        **setup_guide.steamvr_state(pose_output.openvr_paths, BRIDGE / "steamvr_driver" / "build" / "utk_wifi_tracker"),
+        "service": now["service"], "serviceBusy": _service_job["busy"], "serviceError": _service_job["error"],
+        "firewallAllowed": _firewall["state"][0], "firewallBlocked": _firewall["state"][1], "python": service_python(),
+        "ips": ips, "savedIp": memory.get("pcIp", ""), "written": bool(memory.get("written")), "mapped": bool(memory.get("mapped")),
+        "everOnline": bool(memory.get("everOnline")), "everTracked": bool(memory.get("everTracked")),
+        "online": len(online), "tracking": len(tracking), "maps": bridge_takes_map_commands(),
+        "calibratedBefore": (setup_memory.file.parent / "space_cal_profile.json").is_file(),
+        "vr": bool(seen.get("vr")), "viveHub": bool(seen.get("viveHub")), "vrTrackers": seen.get("vrTrackers"), "applied": int(seen.get("applied") or 0),
+    }
+
+
+def guide(seen: dict, want_report: bool = False) -> dict:
+    facts = guide_facts(seen)
+    result = setup_guide.plan(facts)
+    if result["current"] < 0:
+        setup_memory.note(done=True)
+    if want_report:
+        win = sys.getwindowsversion() if sys.platform == "win32" else None
+        result["report"] = setup_guide.report(facts, result, {
+            "UTK Hub": VERSION, "Windows": f"{win.major}.{win.minor}.{win.build}" if win else sys.platform,
+            "Python": sys.version.split()[0], "服务": _service_job["last"] or "这次还没有启动过", "校准转发": pose_output.problem or pose_output.mode,
+        })
+    return {"ok": True, **result}
+
+
+def guide_action(body: dict) -> dict:
+    kind, path = str(body.get("action", "")), str(body.get("path", ""))
+    if kind in ("mapped", "written", "skipMaps"):
+        setup_memory.note(**{kind: True})
+        return {"ok": True}
+    if kind == "installBridge":
+        source = Path(path) if path else setup_guide.find_download(setup_guide.BRIDGE_MARKS, ("*[Uu]ltimate*[Ww]ifi*.zip",))
+        if source is None:
+            return {"ok": False, "error": "没有找到下载好的压缩包，请先下载。"}
+        result = setup_guide.install_zip(source, setup_guide.BRIDGE_MARKS, BRIDGE, "桥接程序")
+        if result["ok"] and setup_guide.bridge_kind(BRIDGE) == "plain":
+            setup_guide.add_extension(BRIDGE, EXTENSION)       # if that fails, the next step of the guide says why
+        return result
+    if kind in ("addExtension", "removeExtension"):
+        with _lock:
+            if map_sync_active() or pc_map_active() or room_active() or _service_job["busy"]:
+                return {"ok": False, "error": "请等待当前的地图、房间或服务操作结束。"}
+            result = setup_guide.add_extension(BRIDGE, EXTENSION) if kind == "addExtension" else setup_guide.remove_extension(BRIDGE)
+            if result["ok"] and kind == "removeExtension":
+                setup_memory.note(skipMaps=True)
+            if result["ok"] and bridge("GET", "/status")[0] == 200:
+                run_app("StopService", "StartService")
+        return result
+    if kind == "installAdb":
+        source = Path(path) if path else setup_guide.find_download(setup_guide.ADB_MARKS, ("*platform-tools*.zip",))
+        if source is None:
+            return {"ok": False, "error": "没有找到下载好的压缩包，请先下载。"}
+        return setup_guide.install_zip(source, setup_guide.ADB_MARKS, ROOT / "platform-tools", " Windows 版的 SDK Platform-Tools")
+    return {"ok": False, "error": "未知操作"}
+
+
 def run_app(*actions: str) -> None:
     """Run the WiFi solution CLI in the background: StartService, StopService, or both in turn."""
     _service_job["busy"] = True
@@ -673,15 +791,35 @@ def run_app(*actions: str) -> None:
         action = ""
         try:
             env = dict(os.environ)
-            for action in actions:
-                extra = ["-DebugLog", *pose_output.prepare()] if action == "StartService" else []
+            queue = list(actions)
+            if "StartService" in queue and not (BRIDGE / "steamvr_driver" / "build" / "utk_wifi_tracker" / "bin").is_dir():
+                queue.insert(queue.index("StartService"), "BuildDriver")        # first start: put the SteamVR driver in place
+            restarted = False
+            while queue:
+                action = queue.pop(0)
+                extra = []
+                if action == "StartService":
+                    # -DebugLog only for a bridge with its own /raw interface, which needs it. The original one switches to JSON poses,
+                    # unpaced, with it, whatever the config says; the pose relay cannot correct those.
+                    kind = setup_guide.bridge_kind(BRIDGE)
+                    if kind == "extension":
+                        setup_guide.add_extension(BRIDGE, EXTENSION)       # up to date with this UTK Hub
+                    extra = [*(["-DebugLog"] if kind == "custom" else []), *pose_output.prepare(), *python_argument()]
+                began = time.time()
                 proc = subprocess.run(
                     ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(APP), "-Action", action, *extra],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=env, timeout=90,
                 )
                 _service_job["last"] = f"{action}: exit {proc.returncode}"
-                if action == "StopService" and action == actions[-1] and bridge("GET", "/status")[0] != 200:
+                if action != "StopService":
+                    _service_job["error"] = setup_guide.explain_service_log(setup_guide.newest_start_log(BRIDGE, began)) if proc.returncode else ""
+                    if proc.returncode:
+                        break
+                if action == "StartService" and not restarted and pose_output.waits_for_driver():
+                    restarted = True        # the bridge has just registered its driver: now our relay can be used
+                    queue = ["StopService", "StartService"]
+                if action == "StopService" and not queue and bridge("GET", "/status")[0] != 200:
                     pose_output.stop_relay()
         except Exception as exc:  # noqa: BLE001
             _service_job["last"] = f"{action}: {exc}"
@@ -845,6 +983,8 @@ def start_mapbuild(ip: str, resume: bool, receivers: list[str], country: str = "
         if room_active() or map_sync_active() or pc_map_active() or _service_job["busy"]:
             return {"ok": False, "error": "请等待当前操作结束。"}
         current = devices()
+        if not bridge_takes_map_commands():
+            return {"ok": False, "error": NO_MAPS}
         if not current.get("debug"):
             return {"ok": False, "error": "请先启动支持房间校准的桥接服务。"}
         if receivers and not current.get("mapSyncReady"):
@@ -1200,7 +1340,7 @@ def start_pc_evolve(
     connected = devices()
     need_push = mode != "merge_only"
     if need_push and not connected.get("mapSyncReady"):
-        return {"ok": False, "error": "桥接服务未就绪或未开启调试模式。"}
+        return {"ok": False, "error": "请停止并重新启动服务，再灌入地图。" if bridge_takes_map_commands() else NO_MAPS}
     online = [d for d in connected["devices"] if d.get("track") in ("tracking", "lost")]
     tracking = [d for d in online if d.get("positionValid")]
     if not tracking:
@@ -1385,7 +1525,7 @@ def open_map_folder(path_str: str = "", category: str = "all") -> dict:
 def start_pc_push(map_dir_str: str, target: str) -> dict:
     connected = devices()
     if not connected.get("mapSyncReady"):
-        return {"ok": False, "error": "桥接服务未就绪或未开启调试模式。"}
+        return {"ok": False, "error": "请停止并重新启动服务，再灌入地图。" if bridge_takes_map_commands() else NO_MAPS}
     map_dir = Path(map_dir_str)
     try:
         meta = pc_map_merger.read_map_meta(map_dir)
@@ -1440,7 +1580,7 @@ def start_map_sync(source: str, receiver: str) -> dict:
             return {"ok": False, "error": "请等待当前操作结束。"}
         connected = devices()
         if not connected.get("mapSyncReady"):
-            return {"ok": False, "error": "地图互传需要支持传图的桥接服务，并以调试模式运行。"}
+            return {"ok": False, "error": "请停止并重新启动服务，再进行地图互传。" if bridge_takes_map_commands() else NO_MAPS}
         by_ip = {d["ip"]: d for d in connected["devices"]}
         if not by_ip.get(source, {}).get("positionValid"):
             return {"ok": False, "error": "请让地图源正常追踪后再试。"}
@@ -1513,6 +1653,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "maps": list_pc_maps(), "job": job_state})
         elif self.path == "/api/mapbuild":
             self._json(200, mapbuild_state())
+        elif self.path.startswith("/api/guide?"):
+            q = urllib.parse.parse_qs(self.path.split("?", 1)[1])
+            num = lambda k: int(q[k][0]) if q.get(k, [""])[0].isdigit() else None  # noqa: E731
+            self._json(200, guide({k: num(k) for k in ("vr", "viveHub", "vrTrackers", "applied")}, bool(num("report"))))
         elif self.path == "/api/usb/status":
             self._json(200, usb_status())
         else:
@@ -1542,8 +1686,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200 if code == 200 else 400, res)
         elif self.path == "/api/service/start":
             if not APP.is_file():
-                self._json(200, {"ok": False, "error": "没有找到 WiFi 桥接程序。请下载 github.com/citrand/Vive_Ultimate_tracker_Wifi_Solution，"
-                                 f"把文件夹改名为 05-Bridge-Driver，放到 {ROOT} 里，运行一次其中的 app\\start.cmd，再重新打开 UTK Hub。"})
+                self._json(200, {"ok": False, "error": "没有找到 WiFi 桥接程序。请打开“新手向导”，按第 1 步安装。"})
                 return
             run_app("StartService")
             self._json(200, {"ok": True})
@@ -1619,6 +1762,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True})
         elif self.path == "/api/usb/apply-wifi":
             self._json(200, usb_apply_wifi(body))
+        elif self.path == "/api/guide":
+            self._json(200, guide_action(body))
         elif self.path == "/api/usb/restore-dongle":
             self._json(200, usb_restore_dongle())
         else:

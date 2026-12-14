@@ -7,6 +7,8 @@
 > - Wi-Fi-only 底层桥接服务与 OpenVR 驱动请从上游作者仓库自行获取（详见文末 [致谢与引用项目](#致谢与引用项目)）。
 > - 本工具仅通过 UTK 自身的局域网点对点同步协议（TCP 8053/8054）在用户个人局域网内备份、融合与同步个人房间地图，**不绕过、不修改任何 HTC 云端或 VIVE Business+ 企业授权校验**。
 
+> 👉 **第一次用？看 [新手教程](docs/%E6%96%B0%E6%89%8B%E6%95%99%E7%A8%8B.md)**，打开程序后跟着「新手向导」一步一步点就行，不需要懂电脑。
+
 ---
 
 ## 核心功能
@@ -28,8 +30,9 @@
    - ⚠️ **测试情况（v1.3.2）**：v1.3.1 的一次校准（画 8）已在真实 SteamVR 里试过；**v1.3.2 的位置转发和新算法、以及持续校准，目前只通过了模拟测试，还没有实机验证**。
 5. **简洁易懂的 Windows 桌面原生控制面板（UTK Hub）** — [`src/hub/UtkHub.cs`](src/hub/UtkHub.cs) + [`src/hub/hub_server.py`](src/hub/hub_server.py)
    - 左侧实时显示在线设备、追踪状态、电量、**轻晃图标摇晃高亮定位**、单台闪灯/关机。
-   - 右侧 3 个清爽标签页：
-     - **空间校准（默认页）**：在桌面上操作与 VR 内相同的持续校准和一次校准（[`src/hub/SpaceCalPanel.cs`](src/hub/SpaceCalPanel.cs)），校准时 SteamVR 要开着。
+   - 右侧 4 个标签页：
+     - **新手向导**：自动检查做到了哪一步，用大白话说明下一步，并提供一键按钮（[`src/hub/GuidePanel.cs`](src/hub/GuidePanel.cs) + [`src/hub/setup_guide.py`](src/hub/setup_guide.py)）。
+     - **空间校准（设置完成后的默认页）**：在桌面上操作与 VR 内相同的持续校准和一次校准（[`src/hub/SpaceCalPanel.cs`](src/hub/SpaceCalPanel.cs)），校准时 SteamVR 要开着。
      - **地图管理与融合**：一键拉取 → 融合 → 并发灌回（融合默认勾选并保留明确「关闭融合」按钮、未全就绪防呆拦截）、电脑地图库随时 Wi-Fi 灌图/备份、实时日志。
      - **重新扫描房间（次要页）**：换新房间时使用的 8 区语音引导建图（[`src/maptools/mapbuild_live.py`](src/maptools/mapbuild_live.py)）与点对点互传（[`src/maptools/mapsync.py`](src/maptools/mapsync.py)）。
 
@@ -59,28 +62,12 @@
 
 ## 用压缩包安装（不用编译）
 
-1. 装 **[Python 3.10 或更新版本](https://www.python.org/downloads/)**，安装时勾选 **Add python.exe to PATH**；装好 **SteamVR**。
-2. 从 [Releases](https://github.com/Kanaeasda-cloud/UTK-WiFi-MapHub/releases) 下载压缩包，**完整解压**到纯英文的短路径，例如 `C:\UTK`。不要在压缩包里直接运行，也不要只拿出 `UTK-Hub.exe`。
-3. 下载 [Wi-Fi 桥接项目](https://github.com/citrand/Vive_Ultimate_tracker_Wifi_Solution)（本压缩包不含它），把文件夹改名为 `05-Bridge-Driver`，和 `01-UTK-Hub` 放在一起，然后运行一次其中的 `app\start.cmd` 安装 SteamVR 驱动。
-   ```text
-   C:\UTK
-   ├── 01-UTK-Hub
-   ├── 02-MapTools
-   └── 05-Bridge-Driver
-   ```
-4. 第一次使用的 UTK 要用 USB 切到 Wi-Fi-only 模式，需要 [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)（`adb`），解压后加入 PATH，再点 UTK Hub 右上角的「USB 配置」。
-5. 双击 `01-UTK-Hub\UTK-Hub.exe`，点「启动服务」。不需要安装 SpaceCalibrator。
+1. 从 [Releases](https://github.com/Kanaeasda-cloud/UTK-WiFi-MapHub/releases) 下载压缩包，**完整解压**到 `C:\UTK` 这样的短路径。
+2. 双击 `01-UTK-Hub\UTK-Hub.exe`，打开「新手向导」，照着做到全部打勾。
 
-> 房间扫描和往 UTK 传图需要桥接服务提供 `POST /trackers/<ip>/raw` 接口（见下方前置依赖第 2 条）。没有这个接口时这两项不可用，连接和校准不受影响。
+向导（v1.4.0 起）会自动检查 Python、桥接程序、SteamVR、防火墙、USB 工具、WiFi 写入、电脑 IP 变化、定位和校准，每次只告诉你下一步做什么；桥接程序和 USB 工具下载后可以自动安装，不用自己解压、改名或配置 PATH。
 
-**打不开或连不上？**
-
-| 看到的提示 | 原因和办法 |
-|---|---|
-| 没有找到 Python / 一直「后台启动中…」/ 后台没有响应 | 没装 Python 或版本太旧。按第 1 步安装，再点「启动服务」重试（v1.3.2 及更早要重新打开程序） |
-| 程序文件不完整 | 压缩包没有完整解压，见第 2 步 |
-| 没有找到 WiFi 桥接程序 | 见第 3 步，文件夹名要完全一致，放好后重新打开程序 |
-| 后台启动后就退出了 | 在 `01-UTK-Hub` 里打开终端运行 `python -I hub_server.py`，把显示的内容发到 Issues |
+图文说明和常见问题见 **[新手教程](docs/%E6%96%B0%E6%89%8B%E6%95%99%E7%A8%8B.md)**。
 
 ---
 
@@ -89,7 +76,7 @@
 ### 前置依赖（请自行从官方/上游获取）
 1. **Windows 10/11** + **Python 3.10+**（测试环境：Python 3.14，仅使用标准库，零第三方 pip 依赖）。
 2. **Wi-Fi 桥接服务与 OpenVR 驱动**：请前往 [`citrand/Vive_Ultimate_tracker_Wifi_Solution`](https://github.com/citrand/Vive_Ultimate_tracker_Wifi_Solution) 自行下载安装，并将环境变量 `UTK_BRIDGE_DIR` 指向该目录（或将其放在本仓库根目录的 `bridge/` 下）。
-   - 若使用 Wi-Fi 建图 / Wi-Fi 灌图触发功能，桥接服务需开启 `--debug-log --full-payload-hex --no-realtime`，并提供单台控制命令下发接口（`POST /trackers/<ip>/raw`，放行 `FW1/FW2/WI<ip>/ATM11/ATM20/ATM21/pMS_*/ALE/AHT`）。
+   - 房间扫描和灌图需要的控制接口（`POST /trackers/<ip>/raw`）由本仓库自己的扩展 [`src/hub/bridge_ext/utkhub_ext.py`](src/hub/bridge_ext/utkhub_ext.py) 提供。「新手向导」会在**你自己电脑上**的桥接里加一行调用来加载它，可以一键还原；本仓库不包含、也不分发桥接项目的代码。
 3. **OpenVR-SpaceCalibrator**（可选）：内置校准不需要它。只有选择备用方式，或 UTK 用接收器连接时才需要它的驱动。使用内置校准时请不要同时打开 SpaceCalibrator，否则两边的校准会叠加。
 4. **Android Platform Tools (`adb`)**（可选）：仅在首次通过 USB 将 UTK 切到 Wi-Fi-only 模式时需要。
 
@@ -99,7 +86,9 @@
 cd src\hub
 run.bat
 ```
-`run.bat` 会自动编译 `UtkHub.cs` 和 `SpaceCalPanel.cs` 生成 `UTK-Hub.exe` 并启动本地面板（后台监听 `127.0.0.1:19010`，仅限本机访问）。
+`run.bat` 会自动编译 `UtkHub.cs`、`SpaceCalPanel.cs` 和 `GuidePanel.cs` 生成 `UTK-Hub.exe` 并启动本地面板（后台监听 `127.0.0.1:19010`，仅限本机访问）。
+
+`python src\hub\test_guide.py` 会模拟新手可能卡住的各种情况，检查向导给出的下一步（不需要追踪器）。
 
 ### 编译并注册 SteamVR Dashboard Overlay（底部小图标 + 自启动）
 ```bat

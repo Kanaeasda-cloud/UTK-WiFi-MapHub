@@ -1,0 +1,28 @@
+name: 我卡住了，需要帮助
+description: 连不上、没有定位、校准不对等使用问题
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先看一下 UTK Hub 里的“新手向导”和[新手教程](https://github.com/Kanaeasda-cloud/UTK-WiFi-MapHub/blob/main/docs/%E6%96%B0%E6%89%8B%E6%95%99%E7%A8%8B.md)，多数问题那里都有答案。
+        这里的内容是公开的，请不要写 WiFi 密码，截图里请遮住序列号和 IP。
+  - type: textarea
+    id: what
+    attributes:
+      label: 卡在哪里？
+      description: 用自己的话说就行。点了什么、看到了什么、UTK 的灯是什么颜色。
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: 诊断信息
+      description: 在 UTK Hub 的“新手向导”里点“复制诊断信息”，然后粘贴到这里（Ctrl+V）。
+    validations:
+      required: true
+  - type: textarea
+    id: picture
+    attributes:
+      label: 截图（可以不填）
+      description: 把图片拖到这个框里。
