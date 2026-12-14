@@ -365,6 +365,7 @@ namespace UtkHub
                 if (s.TryGetValue("errorMm", out v) && v != null) try { mm = Convert.ToDouble(v); } catch { }
                 if (mm > 0 && (running || applied > 0)) f.Add("误差 " + mm.ToString("F1") + " 毫米");
                 if (active && Api.Str(s, "tracker").Length > 0) f.Add("使用 " + Api.Str(s, "tracker"));
+                if (Api.Str(s, "phase") == "Collecting" && Api.Int(s, "pointsWanted", 0) > 0) f.Insert(0, "已采集 " + Api.Int(s, "points", 0) + " / " + Api.Int(s, "pointsWanted", 0) + " 点");
                 if (running && Api.Int(s, "jumps", 0) > 0) f.Add("已自动对齐 " + Api.Int(s, "jumps", 0) + " 次");
             }
             else f.Add(steamVr ? "点开始后会自动启动校准后台" : "校准时 SteamVR 要开着");

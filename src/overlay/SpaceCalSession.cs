@@ -514,6 +514,7 @@ namespace UtkVrOverlay
                     : Engine.NotRigid ? "UTK 没有跟着头显动，请确认它固定在头显上" : "UTK 的佩戴位置变了，请左右转头、点头";
             if (Continuous && Engine.MountUnverified) return "正在对齐，请保持头部平稳一秒";
             if (Continuous ? Engine.NotRigid : Batch.NotRigid) return "UTK 没有跟着" + TargetName(Target) + "动，请贴紧或固定好";
+            if (!Continuous && Batch.NeedsMore) return hmd ? "还差一点：请左右转头，再上下点头" : "还差一点：请换个方向翻转手腕";
             if (!hmd) return Batch.Progress > 0.8 ? "快好了，请再换个方向翻转手腕" : "贴紧" + TargetName(Target) + "，慢慢画 8 字并翻转手腕";
             double nod = Continuous ? Engine.NodDeg : Batch.NodDeg, turn = Continuous ? Engine.TurnDeg : Batch.TurnDeg;
             if (turn >= 25 && nod < 15) return "很好，再上下点几下头";

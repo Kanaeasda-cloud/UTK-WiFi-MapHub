@@ -930,10 +930,12 @@ namespace UtkVrOverlay
         }
     }
     // One calibration: the tracker is held against a controller or the headset, both are moved together, then it is solved in one go.
+    // It ends after a fixed number of points (250, about six seconds). Waiting until the expected error was small took 40 seconds
+    // with real people, who cannot hold a tracker that still. Only a movement that leaves the result open gets more, up to twice as many.
     public class BatchHandCalibrator
     {
         const double Deg = Math.PI / 180;
-        const double GoodFeetMm = 7.0, FairFeetMm = 12.0, MinSec = 5.0;
+        const double OpenFeetMm = 40.0;         // expected error at the feet from which the movement was too one-sided
         struct TimedPose { public double T; public SE3 Pose; }
         readonly List<TimedPose> refs = new List<TimedPose>(4096);
         readonly List<TimedPose> picked = new List<TimedPose>(1024);      // tracker poses worth using
@@ -946,7 +948,8 @@ namespace UtkVrOverlay
 
         public int TargetSamples { get; private set; }
         public int CollectedCount { get { return picked.Count; } }
-        public double Progress { get; private set; }        // 0..1
+        public double Progress { get { return Math.Min(0.99, picked.Count / (double)Math.Max(1, TargetSamples)); } }        // 0..1
+        public bool NeedsMore { get; private set; }         // enough points, but all from much the same movement
         public double NodDeg { get; private set; }
         public double TurnDeg { get; private set; }
         public bool NotRigid { get { return lag.Loose; } }
@@ -967,11 +970,11 @@ namespace UtkVrOverlay
             TargetSamples = targetSamples;
             prior = CalPrior.FromTilt(mapTilt, 0.3);
             refs.Clear(); picked.Clear(); lag.Clear();
-            hasLast = Slipped = false;
+            hasLast = Slipped = NeedsMore = false;
             quick = null;
             lastLook = 0;
             InlierCount = 0;
-            Progress = NodDeg = TurnDeg = EstimatedLatencyMs = RmsPosMm = RmsRotDeg = FeetSigMm = 0;
+            NodDeg = TurnDeg = EstimatedLatencyMs = RmsPosMm = RmsRotDeg = FeetSigMm = 0;
         }
 
         // Feed every frame. Returns true once the movement was enough for a good result.
@@ -982,7 +985,8 @@ namespace UtkVrOverlay
             if (hasLast && (refPose.T - lastRef.T).Norm() < 0.004 && Quat.AngleDeg(refPose.R, lastRef.R) < 1.2) return false;
             lastRef = refPose; hasLast = true;
             if (picked.Count < 6000) picked.Add(new TimedPose { T = now, Pose = tgtPose });
-            if (picked.Count < 40 || now - lastLook < 0.4) return false;
+            if (picked.Count >= TargetSamples * 2) return true;
+            if (picked.Count < 40 || now - lastLook < 0.4 && picked.Count != TargetSamples) return false;
             lastLook = now;
 
             var s = Section(lag.Known ? lag.Ms : 30, 160);
@@ -993,10 +997,9 @@ namespace UtkVrOverlay
             double feet = quick == null ? 200 : quick.FeetSigMm;
             bool fits = quick != null && quick.RmsPosMm < 30 && quick.Inliers > 0.6 * quick.Count;
             if (!fits && quick != null) quick = null;       // begin afresh next time
-            double sec = now - refs[0].T;
-            Progress = Math.Max(0, Math.Min(0.99, Math.Min(sec / MinSec, Math.Log(200 / Math.Max(1, feet)) / Math.Log(200 / GoodFeetMm))));
-            if (!fits || sec < MinSec) return picked.Count >= TargetSamples * 8;
-            return feet <= GoodFeetMm && picked.Count >= TargetSamples / 2 || feet <= FairFeetMm && picked.Count >= TargetSamples * 2 || picked.Count >= TargetSamples * 8;
+            if (picked.Count < TargetSamples) return false;
+            NeedsMore = !(fits && feet <= OpenFeetMm);
+            return !NeedsMore;
         }
 
         // Range of looking up and down, and of turning, in degrees
@@ -1093,7 +1096,7 @@ namespace UtkVrOverlay
             }
             Slipped = n > 5 && (Math.Max((at3[0] - at3[1]).Norm(), Math.Max((at3[1] - at3[2]).Norm(), (at3[0] - at3[2]).Norm())) > 0.015 ||
                 Math.Max(Quat.AngleDeg(r3[0], r3[1]), Math.Max(Quat.AngleDeg(r3[1], r3[2]), Quat.AngleDeg(r3[0], r3[2]))) > 4);
-            return RmsPosMm < 25 && RmsRotDeg < 3 && f.Inliers > 0.6 * f.Count && f.FeetSigMm < 20 && !(Slipped && RmsPosMm > 8);
+            return RmsPosMm < 25 && RmsRotDeg < 3.5 && f.Inliers > 0.55 * f.Count && f.FeetSigMm < 60 && !(Slipped && RmsPosMm > 12);
         }
     }
     // Thread-safe binary-exact Named Pipe client for OpenVR-SpaceCalibratorDriver (\\.\pipe\OpenVRSpaceCalibratorDriver)

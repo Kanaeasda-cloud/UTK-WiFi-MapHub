@@ -870,7 +870,8 @@ namespace UtkVrOverlay
                 if (pct > 0) FillCard(g, new Rectangle(662, 386, Math.Max(14, 576 * pct / 100), 18), pct >= 100 ? Ok : Accent, pct >= 100 ? Ok : Accent, 6);
 
                 double err = cont ? (ses.Engine.RmsPosMm > 0 ? ses.Engine.RmsPosMm : ses.Engine.LiveErrorMm) : ses.Batch.RmsPosMm;
-                DrawMetricBox(g, new Rectangle(662, 428, 280, 120), "误差", err > 0 ? err.ToString("F1") + " 毫米" : "--", err < 15 ? Ok : Warn);
+                if (ses.Phase == CalPhase.Collecting && !cont) DrawMetricBox(g, new Rectangle(662, 428, 280, 120), "已采集", ses.Batch.CollectedCount + " / " + ses.Batch.TargetSamples, Ok);
+            else DrawMetricBox(g, new Rectangle(662, 428, 280, 120), "误差", err > 0 ? err.ToString("F1") + " 毫米" : "--", err < 15 ? Ok : Warn);
                 DrawMetricBox(g, new Rectangle(958, 428, 280, 120), "已对齐的 UTK", (ses.HasApplied ? host.AppliedCount : 0) + " / " + host.Serials.Count, ses.HasApplied ? Ok : Dim);
                 g.DrawString("使用的 UTK：" + (active && ses.Tracker.Length > 0 ? ses.Tracker : "--"), FNorm, text, 664, 574);
                 if (cont) g.DrawString("自动对齐次数：" + ses.Engine.JumpCount, FNorm, dim, 664, 612);

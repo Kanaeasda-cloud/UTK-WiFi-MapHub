@@ -554,7 +554,7 @@ namespace UtkVrOverlay
             {
                 { "ok", true }, { "phase", Session.Phase.ToString() }, { "active", Session.Active }, { "continuous", Session.Continuous },
                 { "target", Session.Target }, { "tracker", Session.Tracker }, { "autoTracker", Session.AutoTracker },
-                { "progress", Session.Progress }, { "instruction", Session.Instruction(now) ?? "" },
+                { "progress", Session.Progress }, { "points", once ? Session.Batch.CollectedCount : 0 }, { "pointsWanted", once ? Session.Batch.TargetSamples : 0 }, { "instruction", Session.Instruction(now) ?? "" },
                 { "inputLost", Session.InputLost }, { "relock", e.NeedsRelock }, { "jumps", e.JumpCount },
                 { "errorMm", once ? Session.Batch.RmsPosMm : e.RmsPosMm > 0 ? e.RmsPosMm : e.LiveErrorMm },
                 { "errorDeg", once ? Session.Batch.RmsRotDeg : e.RmsRotDeg },
