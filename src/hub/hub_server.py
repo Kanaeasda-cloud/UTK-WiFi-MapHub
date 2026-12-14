@@ -48,7 +48,7 @@ APP = BRIDGE / "app" / "UTK-WiFiOnly-App.ps1"
 BRIDGE_API = "http://127.0.0.1:19006"
 PORT = 19010
 API_VERSION = 6
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 NO_MAPS = "传图和房间扫描还没有开启。请打开“新手向导”，点“开启传图和房间扫描”。连接、拉图备份和校准不受影响。"
 EXTENSION = HERE / "bridge_ext" / "utkhub_ext.py"
 MAP_BACKUP_ROOT = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "Map Backups"
@@ -889,9 +889,9 @@ class RoomSetup:
                     if failures:
                         raise RuntimeError(" ".join(failures))
                     if not self.error and not self.cancelled.is_set():
-                        builder.wait(1.5, allow_pose_gap=True)
+                        builder.wait(1.5, max_gap=None)
                         builder.status = None
-                        if not builder.wait_until(builder.tracking, 35, allow_pose_gap=True):
+                        if not builder.wait_until(builder.tracking, 35, max_gap=None):
                             raise RuntimeError("地图源尚未恢复有效追踪。")
             except (OSError, RuntimeError, SystemExit) as exc:
                 reason = "已取消校准。" if self.cancelled.is_set() else str(exc)

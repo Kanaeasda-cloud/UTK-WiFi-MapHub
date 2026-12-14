@@ -49,6 +49,11 @@ BRIDGE = (
 API = "http://127.0.0.1:19006"
 RUNS = Path(__file__).resolve().parent.parent / "runs"
 
+# How long the poses may stay away (s). Trackers stop sending by themselves while they start a new map (3.6-7.1 s in our
+# recordings) and while they save it (3.0-3.7 s); in the scan itself only the WiFi can cause a gap.
+GAP_SCAN, GAP_MAP = 8.0, 30.0
+LOST_MAX = 60.0
+
 # Mark thresholds (degrees from the area's front, camera direction made horizontal).
 # VIVE Hub counted marks around 49 (up), 34 (down), 57 (left), 55 (right) degrees in OpenUT's
 # recording; ours are a little lower so normal swings count.
@@ -159,7 +164,7 @@ class LogSource:
     def _newest() -> Path:
         logs = sorted((BRIDGE / "logs").glob("utk_keepalive_*.ndjson"), key=lambda p: p.stat().st_mtime)
         if not logs:
-            raise SystemExit("no bridge log: start the service with Debug mode")
+            raise SystemExit("没有找到桥接服务的记录。请停止服务，再重新启动。")
         return logs[-1]
 
     def _lines(self):
@@ -257,9 +262,9 @@ def send(ip: str, command: str, out: Output, dry: bool) -> None:
         with urllib.request.urlopen(req, timeout=5) as resp:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raise SystemExit(f"send {command} failed: {exc.code} {exc.read().decode('utf-8', 'replace')}")
+        raise SystemExit(f"命令没有发送成功（{command}，{exc.code} {exc.read().decode('utf-8', 'replace')}）。请确认追踪器在线后再试。")
     if not body.get("ok"):
-        raise SystemExit(f"send {command} failed: {body}")
+        raise SystemExit(f"命令没有发送成功（{command}，{body.get('error')}）。请确认追踪器在线后再试。")
     out.line(f"SEND {command}")
 
 
@@ -278,6 +283,8 @@ class Run:
         self.xyz = None
         self.last_msg = ""
         self.map_loads = 0
+        self.map_created_t = 0.0
+        self.lost_t = 0.0
         self.map_mode_entered = bool(args.resume and not args.replay)
         self.pose_t = 0.0
         self.lost = False
@@ -289,7 +296,8 @@ class Run:
         self.out.on_say = lambda text: self.state.__setitem__("text", text)
 
     # One step of input. Live: read the log tail and sleep a little. Replay: next chunk of the file.
-    def step(self, *, allow_pose_gap: bool = False) -> bool:
+    # max_gap: stop when no pose came for that long; None: wait on.
+    def step(self, *, max_gap: float | None = GAP_SCAN) -> bool:
         if self.cancelled:
             raise SystemExit("cancelled")
         items = self.src.poll() if not self.events else []
@@ -309,9 +317,9 @@ class Run:
         self._apply(batch)
         if not self.args.replay:
             self.now = max(self.now, time.time())
-            if not allow_pose_gap and self.pose_t and self.now - self.pose_t > 3.0:
-                self.out.say("追踪器掉线了，实验中止。请短按电源键唤醒它。", interrupt=True)
-                raise SystemExit("tracker stopped sending poses")
+            if max_gap is not None and self.pose_t and self.now - self.pose_t > max_gap:
+                self.out.say("追踪器掉线了，扫描停止。请短按电源键唤醒它。", interrupt=True)
+                raise SystemExit("追踪器掉线了，扫描没有完成。请短按它的电源键，等列表里显示在线后再点“开始扫描”。")
         return True
 
     def _apply(self, batch) -> None:
@@ -321,6 +329,8 @@ class Run:
                 self.status, self.q, self.xyz = data
                 self.pose_t = t
             elif kind == "msg":
+                if data.startswith("MS") and data.endswith(",3"):
+                    self.map_created_t = t
                 self.on_msg(data)
             elif kind == "sent":
                 self.out.line(f"(replay) PC sent {data}")
@@ -334,6 +344,7 @@ class Run:
             self.out.line(f"     <- {text}")
         if text == "p83:0:0" and not self.lost:
             self.lost = True
+            self.lost_t = self.now
             self.state["lost"] = True
             self.out.say("丢失追踪了。请把追踪器慢慢转回刚才的方向，不要对着天花板。", interrupt=True)
         elif text == "p83:0:8" and self.lost:
@@ -349,25 +360,40 @@ class Run:
             if not self.args.replay:
                 self.now = max(self.now, time.time())
 
-    def wait(self, seconds: float, *, allow_pose_gap: bool = False) -> None:
+    def wait(self, seconds: float, *, max_gap: float | None = GAP_SCAN) -> None:
         self._sync_clock()
         end = self.now + seconds
         while self.now < end:
-            if not self.step(allow_pose_gap=allow_pose_gap):
+            if not self.step(max_gap=max_gap):
                 return
 
-    def wait_until(self, cond, timeout: float, *, allow_pose_gap: bool = False) -> bool:
+    def wait_until(self, cond, timeout: float, *, max_gap: float | None = GAP_SCAN) -> bool:
         self._sync_clock()
         end = self.now + timeout
         while self.now < end:
             if cond():
                 return True
-            if not self.step(allow_pose_gap=allow_pose_gap):
+            if not self.step(max_gap=max_gap):
                 return False
         return cond()
 
     def tracking(self) -> bool:
         return self.status == 2 and self.q is not None
+
+    def sending(self) -> bool:
+        return self.pose_t > 0 and self.now - self.pose_t <= 1.0
+
+    def new_map_ready(self, requested_at: float) -> bool:
+        """Tracks in the NEW map: right after the command the tracker still reports the old one for a moment."""
+        if not (self.tracking() and self.sending()):
+            return False
+        return self.pose_t >= self.map_created_t >= requested_at or self.now - requested_at >= 20.0
+
+    def check_lost(self) -> None:
+        """A map that has only just begun often cannot be found again: do not wait for ever."""
+        if self.lost and not self.args.replay and self.now - self.lost_t > LOST_MAX:
+            self.out.say("一直没有恢复追踪，扫描停止。", interrupt=True)
+            raise SystemExit("丢失追踪超过 1 分钟，扫描没有完成。请把灯打开，从房间中间重新扫描，动作慢一点，镜头不要对着白墙或天花板。")
 
     def scan_area(self, index: int, first_low: bool, first_high: bool, prev_front: float | None) -> float:
         """Run one area; returns its front azimuth."""
@@ -382,6 +408,7 @@ class Run:
             while True:
                 if not self.step():
                     return prev_front
+                self.check_lost()
                 if not self.tracking():
                     continue
                 az, _ = camera_angles(self.q)
@@ -404,6 +431,7 @@ class Run:
         while marks < len(ORDER):
             if not self.step():
                 break
+            self.check_lost()
             if not self.tracking() or self.lost:
                 past_since = None
                 continue
@@ -438,8 +466,9 @@ class Run:
         out.line(f"== live map building on {a.ip}  resume={a.resume} replay={a.replay}")
         self.state["stage"] = "prepare"
         if not a.resume and not a.replay:
-            if not self.wait_until(self.tracking, 5):
-                raise SystemExit("tracker is not tracking now: pick it up until its LED double-blinks green")
+            # It need not know where it is: in a new room it cannot
+            if not self.wait_until(self.sending, 5):
+                raise SystemExit("没有收到追踪器的数据。请短按它的电源键，等列表里显示在线后再试。")
             out.say("建图开始。请把追踪器拿在胸前，镜头朝向房间。")
             for _ in range(3):
                 send(a.ip, "AHT1,1,1,1", out, self.dry)
@@ -447,15 +476,17 @@ class Run:
             for c in ("FW2", f"Wc{a.country}"):
                 send(a.ip, c, out, self.dry)
             self.map_mode_entered = not self.dry
+            requested_at = time.time()
             send(a.ip, "ATM20", out, self.dry)
             self.status = None
             self.state["stage"] = "enter"
             out.say("请慢慢左右移动追踪器，让它开始新地图。")
-            if not self.wait_until(self.tracking, 120):
-                raise SystemExit("no tracking within 120 s after ATM20")
+            if not self.wait_until(lambda: self.new_map_ready(requested_at), 120, max_gap=GAP_MAP):
+                raise SystemExit("2 分钟内没有建立新地图。请把灯打开，拿着追踪器慢慢转向房间的不同方向，再试一次。")
+            self.lost = self.state["lost"] = False
         elif not a.replay:
             if not self.wait_until(self.tracking, 10):
-                raise SystemExit("tracker is not tracking: move it slowly until it tracks")
+                raise SystemExit("追踪器还没有定位。请拿着它在房间里慢慢走动，定位后再试。")
         self.state["stage"] = "center"
         out.say("已就绪。请走到游玩区域的中心，面向正前方，站好不动。")
         if a.replay:
@@ -465,8 +496,8 @@ class Run:
             self.wait(6)
         send(a.ip, "pMS_SC", out, self.dry)
         self.state["stage"] = "crouch"
-        out.say("中心已确定。请蹲下，把追踪器放到膝盖高度。")
-        self.wait(3)
+        out.say("中心已确定。请慢慢蹲下，把追踪器放到膝盖高度，镜头继续朝前。")
+        self.wait(3 if a.replay else 5)
         front = None
         for i in range(4):
             front = self.scan_area(i, first_low=(i == 0), first_high=False, prev_front=front)
@@ -479,11 +510,11 @@ class Run:
         out.say("扫描完成，请保持不动。", interrupt=True)
         self.wait(2.7)
         send(a.ip, "pMS_ES", out, self.dry)
-        self.wait(3.9)
+        self.wait(3.9, max_gap=GAP_MAP)
         previous_loads = self.map_loads
         send(a.ip, "ALE", out, self.dry)
         if not a.replay:
-            ok = self.wait_until(lambda: self.map_loads > previous_loads, 40, allow_pose_gap=True)
+            ok = self.wait_until(lambda: self.map_loads > previous_loads, 40, max_gap=None)
             out.say("地图保存并加载成功。" if ok else "没有收到地图加载成功的消息。")
             self.state["result"] = "ok" if ok else "no_ms6"
         self.state["stage"] = "done"
