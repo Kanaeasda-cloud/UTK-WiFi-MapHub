@@ -1397,7 +1397,8 @@ def start_pc_evolve(
             if src_cnt < 2:
                 # Don't pollute 01-融合地图 with a 1-tracker non-fused copy!
                 shutil.rmtree(tmp_fused, ignore_errors=True)
-                job.set_result(pulled_dirs[0], "pulled")
+                base_dir_path = Path(mres["base_dir"])
+                job.set_result(base_dir_path, "pulled")
                 if safe_push:
                     job.update(
                         f"安全拦截：有效同源地图仅 {src_cnt} 份，单台备份已保存在「02-单台拉取」，未执行回灌。",
@@ -1405,7 +1406,7 @@ def start_pc_evolve(
                         "安全拦截：不足 2 份同源地图，取消回灌以防误覆盖",
                     )
                     return
-                push_dir = pulled_dirs[0]
+                push_dir = base_dir_path
             else:
                 final_name = f"map{map_id}_{ts}_{src_cnt}台_{mres['total_good_keyframes']}帧{mres['total_good_mappoints']}点"
                 final_fused = FUSED_MAP_DIR / final_name
@@ -1430,10 +1431,11 @@ def start_pc_evolve(
             fused_shared = mres.get("fused_shared_mappoints", 0)
             revived = mres.get("revived_mappoints", 0)
             rev_txt = f"/复活{revived}点" if revived else ""
+            arch_label = f"归档至 01-融合地图/{push_dir.name}" if src_cnt >= 2 else f"单源基底 02-单台拉取/{push_dir.name}"
             job.update(
                 f"融合完成：地图 {map_id}（{mres['total_good_keyframes']}帧/{mres['total_good_mappoints']}点，{src_cnt} 台{conf_txt}）",
                 52,
-                f"归档至 01-融合地图/{push_dir.name}：+{mres['added_keyframes']}帧/+{mres['added_mappoints']}点/融合{fused_shared}点{rev_txt}{conf_txt}",
+                f"{arch_label}：+{mres['added_keyframes']}帧/+{mres['added_mappoints']}点/融合{fused_shared}点{rev_txt}{conf_txt}",
             )
 
             if mode == "merge_only":
