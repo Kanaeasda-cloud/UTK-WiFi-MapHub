@@ -70,12 +70,17 @@ class LanMapSync:
                 raise InterruptedError("已取消传图。")
             changed = True
             self.send_command(self.receiver, "FW2")
+            # Brief settle pause: lets any stale port-9005 socket RST/cleanup and lets tracker process FW2 before ATM11
+            if self.cancelled.wait(0.15):
+                raise InterruptedError("已取消传图。")
             self.send_command(self.receiver, "ATM11")
             if not self.wait_for(reader, lambda msg: self.lambda_status(msg, "0,1"), 25):
                 raise TimeoutError("接收端未进入地图同步模式。")
 
             self.state = {"active": True, "text": "正在从地图源接收地图…"}
             self.send_command(self.receiver, f"WI{self.source}")
+            if self.cancelled.wait(0.1):
+                raise InterruptedError("已取消传图。")
             self.send_command(self.receiver, "FW1")
 
             def map_loaded(message):
@@ -103,7 +108,9 @@ class LanMapSync:
             restore_failed = False
             if changed:
                 self.state = {"active": True, "received": received, "text": "正在恢复接收端的日常追踪…"}
-                for command in (f"WI{self.bridge_ip}", "FW2", "ATM21"):
+                for idx, command in enumerate((f"WI{self.bridge_ip}", "FW2", "ATM21")):
+                    if idx > 0:
+                        time.sleep(0.1)
                     try:
                         self.send_command(self.receiver, command)
                     except (OSError, RuntimeError):

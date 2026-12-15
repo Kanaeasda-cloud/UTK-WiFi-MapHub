@@ -12,6 +12,7 @@ Every change wraps a function that exists; if one is missing (another bridge ver
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import ipaddress
 import itertools
@@ -96,7 +97,25 @@ def install(g: dict) -> bool:
         commands[key] = command
         try:
             by = {"ip": target} if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", target) else {"serial": target}
-            result = dict(await send(self, key, **by))
+            result = None
+            last_exc = None
+            for attempt in range(3):
+                # Prune already-closing stale sockets for this IP so one dead writer doesn't abort live writers
+                writers_map = getattr(self, "_active_control_writers", None)
+                if isinstance(writers_map, dict) and "ip" in by:
+                    per_ip = writers_map.get(by["ip"])
+                    if isinstance(per_ip, dict):
+                        for w in [w for w in list(per_ip) if getattr(w, "is_closing", lambda: False)()]:
+                            per_ip.pop(w, None)
+                try:
+                    result = dict(await send(self, key, **by))
+                    break
+                except OSError as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.08)
+            if result is None:
+                return 503, {"ok": False, "error": f"control_send_failed: {last_exc}"}
         finally:
             commands.pop(key, None)
         if result.get("ok") and command[:2] in ("Ws", "Wt", "Wp"):

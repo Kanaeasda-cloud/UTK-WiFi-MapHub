@@ -48,7 +48,7 @@ APP = BRIDGE / "app" / "UTK-WiFiOnly-App.ps1"
 BRIDGE_API = "http://127.0.0.1:19006"
 PORT = 19010
 API_VERSION = 6
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 NO_MAPS = "传图和房间扫描还没有开启。请打开“新手向导”，点“开启传图和房间扫描”。连接、拉图备份和校准不受影响。"
 EXTENSION = HERE / "bridge_ext" / "utkhub_ext.py"
 MAP_BACKUP_ROOT = Path(os.environ.get("LOCALAPPDATA", str(ROOT))) / "UTK Hub" / "Map Backups"
@@ -1555,9 +1555,19 @@ def map_sync_active() -> bool:
 
 
 def send_tracker(ip, command):
-    code, reply = bridge("POST", f"/trackers/{ip}/raw", {"command": command})
-    if code != 200 or not reply.get("ok") or ip not in reply.get("sent", []):
-        raise RuntimeError(f"追踪器 {ip} 未收到命令 {command}。")
+    # Retry briefly: a tracker may hold a stale half-open port-9005 socket that RSTs right after FW2
+    # and takes a few milliseconds for the bridge to prune before the live socket answers cleanly.
+    delays = (0.15, 0.25, 0.4, 0.6, 1.0)
+    last_code, last_reply = 0, {}
+    for attempt in range(len(delays) + 1):
+        code, reply = bridge("POST", f"/trackers/{ip}/raw", {"command": command})
+        if code == 200 and reply.get("ok") and ip in reply.get("sent", []):
+            return
+        last_code, last_reply = code, reply if isinstance(reply, dict) else {}
+        if attempt < len(delays):
+            time.sleep(delays[attempt])
+    detail = last_reply.get("error") or (f"HTTP {last_code}" if last_code else "桥接无响应")
+    raise RuntimeError(f"追踪器 {ip} 未收到命令 {command}（{detail}）。")
 
 
 def make_map_sync(source, receiver, localize_timeout=90):
