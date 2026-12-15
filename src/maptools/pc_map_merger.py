@@ -395,31 +395,40 @@ def merge_same_origin_maps(
             raise ValueError(f"输出目录 {out_dir} 不能与输入源目录 {p} 相同或存在包含关系。")
 
     metas = [read_map_meta(Path(p)) for p in source_dirs]
-    # Pick the richest & highest-observation map as base
-    metas.sort(key=lambda m: (m["good_kfs"], m["good_mps"], m["obs_sum"]), reverse=True)
-    base = metas[0]
+
+    # Group maps by same-origin cohort so the MAJORITY cohort (most trackers sharing the same scan)
+    # wins as base — preventing a single stale/old-map tracker with more KFs from hijacking the merge!
+    cohorts: dict[tuple, list[dict]] = {}
+    for m in metas:
+        if m["create_sys_time"]:
+            ckey: tuple = ("ctime", m["map_id"], m["create_sys_time"])
+        elif m["init_kf_id"] > 0:
+            ckey = ("initkf", m["map_id"], m["init_kf_id"])
+        else:
+            ckey = ("single", str(m["dir"]))
+        cohorts.setdefault(ckey, []).append(m)
+
+    for grp in cohorts.values():
+        grp.sort(key=lambda m: (m["good_kfs"], m["good_mps"], m["obs_sum"]), reverse=True)
+
+    ranked_cohorts = sorted(
+        cohorts.values(),
+        key=lambda g: (len(g), g[0]["good_kfs"], g[0]["good_mps"], g[0]["obs_sum"]),
+        reverse=True,
+    )
+    compatible = list(ranked_cohorts[0])
+    base = compatible[0]
     map_id = base["map_id"]
 
-    compatible = [base]
     skipped = []
-    for m in metas[1:]:
-        if base["create_sys_time"] and m["create_sys_time"]:
-            same_origin = m["map_id"] == base["map_id"] and m["create_sys_time"] == base["create_sys_time"]
-        else:
-            same_origin = (
-                m["map_id"] == base["map_id"]
-                and base["init_kf_id"] > 0
-                and m["init_kf_id"] == base["init_kf_id"]
-            )
-        if same_origin:
-            compatible.append(m)
-        else:
+    for other_grp in ranked_cohorts[1:]:
+        for m in other_grp:
             skipped.append(
                 {
                     "dir": str(m["dir"]),
                     "map_id": m["map_id"],
                     "create_sys_time": m["create_sys_time"],
-                    "reason": "不同次扫描的独立地图（坐标系不同），已自动跳过",
+                    "reason": f"不同次扫描的独立地图（地图 {m['map_id']}，坐标系与主流 {len(compatible)} 台地图 {map_id} 不同），已自动跳过",
                 }
             )
 
@@ -431,12 +440,15 @@ def merge_same_origin_maps(
     dst_map = stage_dir / f"map_{map_id}.db"
     dst_kf = stage_dir / f"kf_{map_id}.db"
 
-    log(f"以 {base['dir'].name}（{base['good_kfs']} 关键帧 / {base['good_mps']} 地图点）为基底…")
+    log(f"以主流同源组（{len(compatible)}/{len(metas)} 台 · 地图 {map_id}）中的 {base['dir'].name}（{base['good_kfs']} 关键帧 / {base['good_mps']} 地图点）为基底…")
     shutil.copy2(base["general_db"], dst_gen)
     shutil.copy2(base["map_db"], dst_map)
     shutil.copy2(base["kf_db"], dst_kf)
-    if (base["dir"] / "gravity_info.bin").is_file():
-        shutil.copy2(base["dir"] / "gravity_info.bin", stage_dir / "gravity_info.bin")
+    for m in compatible:
+        grav_src = m["dir"] / "gravity_info.bin"
+        if grav_src.is_file():
+            shutil.copy2(grav_src, stage_dir / "gravity_info.bin")
+            break
 
     g_dst = sqlite3.connect(str(dst_gen))
     m_dst = sqlite3.connect(str(dst_map))
